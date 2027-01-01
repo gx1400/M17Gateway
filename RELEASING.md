@@ -18,7 +18,7 @@ Run the **Tag** workflow (Actions → Tag → Run workflow):
 - **branch:** the branch whose current commit is released, `main` by default.
 
 It runs the **Release** workflow, which:
-1. builds the gateway with the top-level `Makefile` on Debian bookworm for linux amd64, arm64 and armhf, each plain and with gpsd;
+1. builds the gateway with the top-level `Makefile` on Debian bookworm and on Debian trixie, each for amd64, arm64 and armhf, plain and with gpsd: 12 archives;
 2. runs the unit and end-to-end tests on every build, under qemu for the ARM ones;
 3. packages each build with the sample configuration, the voice prompts, the host file script and the systemd unit;
 4. then tags the commit;
@@ -30,9 +30,18 @@ Pushing a `vX.Y.Z` tag by hand also runs the Release workflow for that tag. Runn
 
 The first release is `v1.0.0`: the gateway has been in use for years, and its settings, commands and replies are what the version number now promises to keep.
 
+## Which Debian release
+
+Each binary is built with a Debian release's own compiler and libraries, and runs on that release and later ones that still have the same libraries:
+- A **bookworm** build needs glibc 2.34 or newer. It runs on bookworm and trixie (Pi-Star 4.3, Raspberry Pi OS 12 and 13).
+- A **trixie** build needs glibc 2.38 or newer, and bookworm has 2.36, so it doesn't run on bookworm.
+- A **gpsd** build also needs its release's libgps: `libgps.so.28` on bookworm, `libgps.so.30` on trixie. So a bookworm gpsd build doesn't run on trixie (current WPSD). Use the trixie one there.
+
+Each archive's `VERSION` file lists the glibc and libraries its binary needs.
+
 ## Building the same archive locally
 
-On Debian bookworm:
+On Debian bookworm or trixie (the archive is named for the one it's built on):
 
 ```
 ci/deps.sh armhf                          # toolchain for the target: amd64, arm64 or armhf
