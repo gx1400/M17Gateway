@@ -1,0 +1,188 @@
+/*
+ *   Copyright (C) 2027 by NZ0P
+ *
+ *   This program is free software; you can redistribute it and/or modify
+ *   it under the terms of the GNU General Public License as published by
+ *   the Free Software Foundation; either version 2 of the License, or
+ *   (at your option) any later version.
+ *
+ *   This program is distributed in the hope that it will be useful,
+ *   but WITHOUT ANY WARRANTY; without even the implied warranty of
+ *   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ *   GNU General Public License for more details.
+ *
+ *   You should have received a copy of the GNU General Public License
+ *   along with this program; if not, write to the Free Software
+ *   Foundation, Inc., 675 Mass Ave, Cambridge, MA 02139, USA.
+ */
+
+#include "Test.h"
+#include "TempFile.h"
+
+#include "Conf.h"
+
+#if !defined(SOURCE_DIR)
+#define	SOURCE_DIR ".."
+#endif
+
+// The sample configuration shipped with the gateway reads as it says
+TEST(conf_sample_ini)
+{
+	CConf conf(SOURCE_DIR "/M17Gateway.ini");
+	CHECK(conf.read());
+
+	CHECK_EQ(conf.getCallsign(), std::string("G4KLX"));
+	CHECK_EQ(conf.getSuffix(), std::string("R"));
+	CHECK_EQ(conf.getRptAddress(), std::string("127.0.0.1"));
+	CHECK_EQ(conf.getRptPort(), (unsigned short)17011U);
+	CHECK_EQ(conf.getMyPort(), (unsigned short)17010U);
+	CHECK(!conf.getDebug());
+	CHECK(!conf.getDaemon());
+	CHECK(conf.getRFDrop().empty());
+
+	CHECK_EQ(conf.getRxFrequency(), 430475000U);
+	CHECK_EQ(conf.getTxFrequency(), 439475000U);
+
+	CHECK_EQ(conf.getLogDisplayLevel(), 1U);
+	CHECK_EQ(conf.getLogFileLevel(), 1U);
+	CHECK_EQ(conf.getLogFileRoot(), std::string("M17Gateway"));
+
+	CHECK(!conf.getAPRSEnabled());
+	CHECK(!conf.getGPSDEnabled());
+
+	CHECK(conf.getVoiceEnabled());
+	CHECK_EQ(conf.getVoiceLanguage(), std::string("en_GB"));
+	CHECK_EQ(conf.getVoiceDirectory(), std::string("./Audio"));
+
+	CHECK_EQ(conf.getNetworkPort(), (unsigned short)17000U);
+	CHECK_EQ(conf.getNetworkHosts1(), std::string("./M17Hosts.txt"));
+	CHECK_EQ(conf.getNetworkHosts2(), std::string("./private/M17Hosts.txt"));
+	CHECK_EQ(conf.getNetworkReloadTime(), 60U);
+	CHECK_EQ(conf.getNetworkStartup(), std::string(""));
+	CHECK(conf.getNetworkRevert());
+	CHECK_EQ(conf.getNetworkHangTime(), 240U);
+
+	CHECK(!conf.getRemoteCommandsEnabled());
+	CHECK_EQ(conf.getRemoteCommandsPort(), (unsigned short)6076U);
+}
+
+// Keys a file leaves out keep these defaults
+TEST(conf_defaults)
+{
+	CTempFile ini("[General]\nCallsign=N1ADJ\n");
+	CConf conf(ini.path());
+	CHECK(conf.read());
+
+	CHECK_EQ(conf.getSuffix(), std::string("M"));
+	CHECK_EQ(conf.getRptPort(), (unsigned short)0U);
+	CHECK_EQ(conf.getNetworkHangTime(), 60U);
+	CHECK_EQ(conf.getNetworkReloadTime(), 0U);
+	CHECK(!conf.getNetworkRevert());
+	CHECK(conf.getVoiceEnabled());
+	CHECK_EQ(conf.getVoiceLanguage(), std::string("en_GB"));
+	CHECK(!conf.getRemoteCommandsEnabled());
+	CHECK_EQ(conf.getRemoteCommandsPort(), (unsigned short)6076U);
+	CHECK_EQ(conf.getAPRSAddress(), std::string("127.0.0.1"));
+	CHECK_EQ(conf.getAPRSPort(), 8673U);
+	CHECK_EQ(conf.getGPSDPort(), std::string("2947"));
+}
+
+TEST(conf_missing_file)
+{
+	CConf conf("/nonexistent/M17Gateway.ini");
+	CHECK(!conf.read());
+}
+
+// The callsign and suffix are upper-cased
+TEST(conf_callsign_upper_case)
+{
+	CTempFile ini("[General]\nCallsign=n1adj\nSuffix=h\n");
+	CConf conf(ini.path());
+	CHECK(conf.read());
+
+	CHECK_EQ(conf.getCallsign(), std::string("N1ADJ"));
+	CHECK_EQ(conf.getSuffix(), std::string("H"));
+}
+
+// The startup reflector is stored in the nine-character form, whichever way it is written
+TEST(conf_startup_reflector_forms)
+{
+	CTempFile a("[Network]\nStartup=M17-M17_C\n");
+	CConf confA(a.path());
+	CHECK(confA.read());
+	CHECK_EQ(confA.getNetworkStartup(), std::string("M17-M17 C"));
+
+	CTempFile b("[Network]\nStartup=URFSIN_C\n");
+	CConf confB(b.path());
+	CHECK(confB.read());
+	CHECK_EQ(confB.getNetworkStartup(), std::string("URFSIN  C"));
+}
+
+// RFDrop is a comma separated, upper-cased list with spaces trimmed
+TEST(conf_rf_drop_list)
+{
+	CTempFile ini("[General]\nRFDrop=parrot, Ctrl ,,XYZ\n");
+	CConf conf(ini.path());
+	CHECK(conf.read());
+
+	std::vector<std::string> drop = conf.getRFDrop();
+	CHECK_EQ(drop.size(), (size_t)3U);
+	if (drop.size() == 3U) {
+		CHECK_EQ(drop[0U], std::string("PARROT"));
+		CHECK_EQ(drop[1U], std::string("CTRL"));
+		CHECK_EQ(drop[2U], std::string("XYZ"));
+	}
+}
+
+// An unquoted # starts a comment, so a # destination in RFDrop needs the value in quotes
+TEST(conf_rf_drop_hash_needs_quotes)
+{
+	CTempFile plain("[General]\nRFDrop=PARROT,#CTRL\n");
+	CConf confPlain(plain.path());
+	CHECK(confPlain.read());
+	CHECK_EQ(confPlain.getRFDrop().size(), (size_t)1U);
+
+	CTempFile quoted("[General]\nRFDrop=\"parrot, #Ctrl ,,XYZ\"\n");
+	CConf conf(quoted.path());
+	CHECK(conf.read());
+
+	std::vector<std::string> drop = conf.getRFDrop();
+	CHECK_EQ(drop.size(), (size_t)3U);
+	if (drop.size() == 3U) {
+		CHECK_EQ(drop[0U], std::string("PARROT"));
+		CHECK_EQ(drop[1U], std::string("#CTRL"));
+		CHECK_EQ(drop[2U], std::string("XYZ"));
+	}
+}
+
+// An unquoted value ends at a #, and trailing blanks are removed; a quoted value is kept whole
+TEST(conf_comments_and_quotes)
+{
+	CTempFile ini("[Info]\nName=Nowhere   # a comment\nDescription=\"Multi # Mode\"\n");
+	CConf conf(ini.path());
+	CHECK(conf.read());
+
+	CHECK_EQ(conf.getName(), std::string("Nowhere"));
+	CHECK_EQ(conf.getDescription(), std::string("Multi # Mode"));
+}
+
+// Keys in an unknown section are ignored, not applied to the previous section
+TEST(conf_unknown_section_is_ignored)
+{
+	CTempFile ini("[General]\nCallsign=N1ADJ\n[Something Else]\nCallsign=G4KLX\n");
+	CConf conf(ini.path());
+	CHECK(conf.read());
+
+	CHECK_EQ(conf.getCallsign(), std::string("N1ADJ"));
+}
+
+// 1 is true; anything else, "true" included, is false (how every boolean key reads today)
+TEST(conf_booleans_are_one_or_zero)
+{
+	CTempFile ini("[Remote Commands]\nEnable=true\n[Network]\nRevert=1\n");
+	CConf conf(ini.path());
+	CHECK(conf.read());
+
+	CHECK(!conf.getRemoteCommandsEnabled());
+	CHECK(conf.getNetworkRevert());
+}
