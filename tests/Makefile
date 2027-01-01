@@ -11,6 +11,8 @@
 CXX      ?= c++
 CXXFLAGS ?= -g -O1 -Wall -std=c++11 -pthread
 PYTHON   ?= python3
+# A command to run the test binary with, such as qemu-arm for a cross-compiled build
+RUN      ?=
 
 SRC   = ..
 BUILD = build
@@ -25,7 +27,7 @@ CPPFLAGS = -DHAVE_LOG_H -DSOURCE_DIR='"$(abspath $(SRC))"' -I$(SRC) -Iunit
 all:	unit e2e
 
 unit:	$(BUILD)/unit-tests
-	cd $(BUILD) && ./unit-tests
+	cd $(BUILD) && $(RUN) ./unit-tests
 
 e2e:
 	$(MAKE) -C $(SRC)

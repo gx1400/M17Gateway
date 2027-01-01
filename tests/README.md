@@ -32,4 +32,6 @@ The tests pin what the gateway does today. If a change makes one fail, either th
 
   `e2e/fakes.py` has the fake reflector, the fake MMDVMHost and the frame formats. Run one test with `python3 tests/e2e/run.py ./M17Gateway -k echo`. Set `E2E_SHOW_LOG=1` to see the gateway's output for every test; a failing test shows it anyway.
 
+To test a cross-compiled build under emulation, pass `RUN=qemu-arm` to the unit tests (`make -C tests unit CXX=arm-linux-gnueabihf-g++ RUN=qemu-arm`) and set `E2E_EXEC=qemu-arm` for the end-to-end tests. The release workflow does this for arm64 and armhf.
+
 Everything runs on 127.0.0.1 with free ports chosen at run time, so tests don't need root or a network.
