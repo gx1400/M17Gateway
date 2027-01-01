@@ -1,7 +1,8 @@
 name: Release
 
-# Builds, tests and publishes a release: binaries for linux amd64, arm64 and armhf, each plain
-# and with gpsd, with SHA256SUMS and build provenance attestations.
+# Builds, tests and publishes a release: binaries for Debian bookworm and trixie (Raspberry Pi OS
+# and the hotspot images built on them), each for amd64, arm64 and armhf, plain and with gpsd,
+# with SHA256SUMS and build provenance attestations.
 #
 # - Pushing a vX.Y.Z tag releases that tag.
 # - The Tag workflow calls this with a new version and a commit. The tag is only created once
@@ -123,8 +124,9 @@ jobs:
   build:
     needs: resolve
     runs-on: ubuntu-24.04
-    # The same system as build.yml, WPSD and Pi-Star, so the binaries run there
-    container: debian:bookworm
+    # Each Debian release's own compiler and libraries, so a binary runs on the release it's named
+    # for: one built on trixie needs trixie's glibc, and a gpsd build needs that release's libgps
+    container: debian:${{ matrix.debian }}
     timeout-minutes: 30
     defaults:
       run:
@@ -132,9 +134,10 @@ jobs:
     strategy:
       fail-fast: true
       matrix:
+        debian: [bookworm, trixie]
         arch: [amd64, arm64, armhf]
         variant: [plain, gpsd]
-    name: build (${{ matrix.arch }}, ${{ matrix.variant }})
+    name: build (${{ matrix.debian }}, ${{ matrix.arch }}, ${{ matrix.variant }})
     steps:
       - name: Install build dependencies
         run: |
@@ -159,7 +162,7 @@ jobs:
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: dist-${{ matrix.arch }}-${{ matrix.variant }}
+          name: dist-${{ matrix.debian }}-${{ matrix.arch }}-${{ matrix.variant }}
           path: dist/*.tar.gz
           if-no-files-found: error
           retention-days: 7
@@ -215,17 +218,24 @@ jobs:
           set -euo pipefail
           date=$(sed -n 's/.*VERSION = "\(.*\)".*/\1/p' Version.h)
           cat > notes.md <<EOF
-          Built from \`${SHA:0:7}\` on Debian bookworm, the system WPSD and Pi-Star use. The program's own version string stays \`$date\` (\`Version.h\`); \`-v\` also prints the commit.
+          Built from \`${SHA:0:7}\`. The program's own version string stays \`$date\` (\`Version.h\`); \`-v\` also prints the commit.
 
-          | File | For |
+          Pick the archive for the Debian release your system is built on (\`grep VERSION_CODENAME /etc/os-release\`):
+
+          | Release | Systems | Notes |
+          |---|---|---|
+          | \`bookworm\` | Raspberry Pi OS 12, Pi-Star 4.3 | also runs on trixie, except the gpsd build |
+          | \`trixie\` | Raspberry Pi OS 13, current WPSD | needs trixie or newer |
+
+          | Part of the name | For |
           |---|---|
-          | \`*-linux-armhf-*\` | 32-bit Raspberry Pi OS (Pi-Star, WPSD, Pi Zero / 2 / 3) |
-          | \`*-linux-arm64-*\` | 64-bit Raspberry Pi OS and other arm64 systems |
-          | \`*-linux-amd64-*\` | x86-64 PCs |
-          | \`*-plain\` | no GPS |
-          | \`*-gpsd\` | \`[GPSD]\` support; needs \`libgps28\` (\`apt install libgps28\`) |
+          | \`armhf\` | 32-bit Raspberry Pi OS (Pi Zero, 2, 3 and most hotspot images) |
+          | \`arm64\` | 64-bit Raspberry Pi OS and other arm64 systems |
+          | \`amd64\` | x86-64 PCs |
+          | \`plain\` | no GPS |
+          | \`gpsd\` | \`[GPSD]\` support; needs that release's libgps (\`libgps28\` on bookworm, \`libgps30t64\` on trixie) |
 
-          Each archive has the binary, \`M17Gateway.ini\`, \`Audio/\`, \`M17HostsUpdate.sh\`, the systemd unit and a \`VERSION\` file. Check downloads with \`sha256sum -c SHA256SUMS --ignore-missing\`, and their build provenance with \`gh attestation verify <file> --repo $GITHUB_REPOSITORY\`.
+          Each archive has the binary, \`M17Gateway.ini\`, \`Audio/\`, \`M17HostsUpdate.sh\`, the systemd unit and a \`VERSION\` file that lists what the binary needs. Check downloads with \`sha256sum -c SHA256SUMS --ignore-missing\`, and their build provenance with \`gh attestation verify <file> --repo $GITHUB_REPOSITORY\`.
           EOF
 
           flags=()

@@ -7,7 +7,7 @@
 # the Free Software Foundation; either version 2 of the License, or
 # (at your option) any later version.
 #
-# Install what a release build needs on Debian bookworm, for one target architecture.
+# Install what a release build needs on Debian bookworm or trixie, for one target architecture.
 #
 #	ci/deps.sh <amd64|arm64|armhf>
 #
