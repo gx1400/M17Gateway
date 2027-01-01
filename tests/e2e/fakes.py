@@ -256,7 +256,9 @@ class Gateway:
 
     def __enter__(self):
         self.log = open(self.log_path, "w")
-        self.proc = subprocess.Popen([self.binary, self.ini], stdout=self.log, stderr=subprocess.STDOUT)
+        # E2E_EXEC runs the binary through another command, such as qemu-arm for a cross-compiled build
+        wrapper = os.environ.get("E2E_EXEC", "").split()
+        self.proc = subprocess.Popen(wrapper + [self.binary, self.ini], stdout=self.log, stderr=subprocess.STDOUT)
         time.sleep(0.3)
         return self
 
