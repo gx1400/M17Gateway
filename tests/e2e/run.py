@@ -132,6 +132,18 @@ class StartupTest(GatewayTest):
         self.assertIsNone(self.refl.recv_until(lambda d: d[:4] == b"CONN", timeout=4.0))
         self.assertEqual(gw.command("status"), "m17:disc")
 
+    # A reflector whose ACKN is lost on the way, but which PINGs the client it has added
+    def test_lost_ackn_is_recovered_by_a_ping(self):
+        gw = self.gateway(startup="M17-M17_C")
+        self.assertIsNotNone(self.refl.wait_conn())
+        self.refl.send(self.refl.control("PING"))
+        self.assertIsNotNone(self.refl.recv_until(lambda d: d[:4] == b"PONG"))
+        time.sleep(0.3)
+        self.assertEqual(gw.command("status"), "m17:conn")
+        self.assertIsNone(self.refl.recv_until(lambda d: d[:4] == b"CONN", timeout=3.5), "CONN sent again")
+        gw.stop()
+        self.assertIn("ACKN was lost", gw.output())
+
     def test_ping_gets_pong(self):
         self.linked_gateway()
         self.refl.send(self.refl.control("PING"))

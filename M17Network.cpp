@@ -201,6 +201,15 @@ void CM17Network::clock(unsigned int ms)
 	}
 
 	if (::memcmp(buffer + 0U, "PING", 4U) == 0) {
+		if (m_state == M17NET_STATUS::LINKING) {
+			// A reflector only PINGs clients it has accepted, so its ACKN was lost on the
+			// way: take the link as made. The CONN isn't sent again, as some reflectors
+			// refuse a second CONN from a client they already have.
+			m_timer.stop();
+			m_state = M17NET_STATUS::LINKED;
+			LogMessage("Reflector %s is PINGing while linking, its ACKN was lost, taking the link as accepted", m_name.c_str());
+		}
+
 		if (m_state == M17NET_STATUS::LINKED) {
 			m_timeout.start();
 			sendPong();
