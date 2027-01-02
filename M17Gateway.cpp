@@ -512,6 +512,9 @@ int CM17Gateway::run()
 		// <Name>/availability says online, retained, while the gateway is connected to the broker, and
 		// offline once it has stopped or the broker has lost it
 		m_mqtt->setAvailability("availability", "online", "offline");
+		// For a broker that isn't on this machine
+		if (m_conf.getMQTTTLSEnabled())
+			m_mqtt->setTLS(m_conf.getMQTTCAFile());
 		ret = m_mqtt->open();
 		if (!ret) {
 			delete m_mqtt;
@@ -1633,6 +1636,7 @@ void CM17Gateway::writeStateInfo()
 	features["gpsd"]              = m_conf.getGPSDEnabled();
 	features["telemetry"]         = m_conf.getMQTTTelemetry();
 	features["stream_events"]     = m_conf.getMQTTStreamEvents();
+	features["tls"]               = m_conf.getMQTTTLSEnabled();
 	json["features"] = features;
 
 	publishObject(m_conf.getMQTTName(), "state/info", "info", json, true, MQTT_QOS::AT_LEAST_ONCE);

@@ -19,8 +19,9 @@ set -euo pipefail
 arch=${1:?usage: ci/deps.sh <amd64|arm64|armhf>}
 host=$(dpkg --print-architecture)
 
-# mosquitto is the broker the end-to-end tests run, always for the build machine's architecture
-packages=(build-essential git ca-certificates python3 file nlohmann-json3-dev mosquitto)
+# mosquitto is the broker the end-to-end tests run, always for the build machine's architecture,
+# and openssl makes the certificate for its TLS port
+packages=(build-essential git ca-certificates python3 file nlohmann-json3-dev mosquitto openssl)
 
 if [ "$arch" = "$host" ]; then
 	packages+=(libgps-dev libmosquitto-dev)

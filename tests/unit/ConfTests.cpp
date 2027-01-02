@@ -96,6 +96,8 @@ TEST(conf_defaults)
 	CHECK(!conf.getMQTTRetainedCommands());
 	CHECK_EQ(conf.getMQTTTelemetry(), 60U);
 	CHECK(!conf.getMQTTStreamEvents());
+	CHECK(!conf.getMQTTTLSEnabled());
+	CHECK_EQ(conf.getMQTTCAFile(), std::string(""));
 	CHECK_EQ(conf.getGPSDPort(), std::string("2947"));
 }
 
@@ -172,6 +174,21 @@ TEST(conf_mqtt_stream_events)
 	CConf conf(on.path());
 	CHECK(conf.read());
 	CHECK(conf.getMQTTStreamEvents());
+}
+
+// TLS to the broker only when asked for, also with the sample file
+TEST(conf_mqtt_tls)
+{
+	CConf sample(SOURCE_DIR "/M17Gateway.ini");
+	CHECK(sample.read());
+	CHECK(!sample.getMQTTTLSEnabled());
+	CHECK_EQ(sample.getMQTTCAFile(), std::string(""));
+
+	CTempFile on("[General]\nCallsign=N1ADJ\n\n[MQTT]\nTLS=1\nCAFile=/etc/ssl/ca.pem\n");
+	CConf conf(on.path());
+	CHECK(conf.read());
+	CHECK(conf.getMQTTTLSEnabled());
+	CHECK_EQ(conf.getMQTTCAFile(), std::string("/etc/ssl/ca.pem"));
 }
 
 // Without MQTT, APRS goes to this address and port over UDP
