@@ -7,6 +7,7 @@
 		"module": {"type": "string", "pattern": "^[A-Z]$"},
 		"action": {"type": "string", "enum": ["linking", "unlinked", "failed", "relinking"]},
 		"protocol": {"type": "string", "enum": ["m17"]},
+		"schema": {"$comment": "On the topics M17Gateway adds to G4KLX's. Raised when a field changes its meaning or goes, not when one is added.", "type": "integer", "enum": [1]},
 		"reason": {"type": "string", "enum": ["user", "timer", "remote", "startup", "established", "rejected", "shutdown"]}
 	},
 
@@ -26,5 +27,53 @@
 		"module": {"$ref": "#/$defs/module"},
 		"protocol": {"$ref": "#/$defs/protocol"},
 		"required": ["timestamp", "action", "protocol"]
+	},
+
+	"state/link": {
+		"$comment": "Published on <Name>/state/link as {\"link\": {...}}, retained, at every change and again at every connect to the broker. The link object above as it was last published, with what it amounts to. Always the whole state. m17-gateway publishes its link object on the same topic.",
+		"type": "object",
+		"timestamp": {"$ref": "#/$defs/timestamp"},
+		"action": {"$ref": "#/$defs/action"},
+		"reason": {"$ref": "#/$defs/reason"},
+		"reflector": {"$ref": "#/$defs/reflector"},
+		"module": {"$ref": "#/$defs/module"},
+		"protocol": {"$ref": "#/$defs/protocol"},
+		"schema": {"$ref": "#/$defs/schema"},
+		"state": {"type": "string", "enum": ["linked", "linking", "unlinked", "failed", "refused"]},
+		"since": {"$comment": "When state last changed", "$ref": "#/$defs/timestamp"},
+		"held_command": {"$comment": "A Reflector command waiting for a clear channel ([Remote Commands] WaitForClear), when there is one", "type": "string"},
+		"required": ["timestamp", "action", "protocol", "schema", "state", "since"]
+	},
+
+	"state/info": {
+		"$comment": "Published on <Name>/state/info as {\"info\": {...}}, retained, at every connect to the broker.",
+		"type": "object",
+		"timestamp": {"$ref": "#/$defs/timestamp"},
+		"schema": {"$ref": "#/$defs/schema"},
+		"program": {"type": "string", "enum": ["M17Gateway"]},
+		"version": {"type": "string"},
+		"commit": {"type": "string"},
+		"built": {"type": "string"},
+		"started": {"$ref": "#/$defs/timestamp"},
+		"callsign": {"type": "string"},
+		"suffix": {"type": "string"},
+		"options": {"$comment": "What the program was built with", "type": "object", "gpsd": {"type": "boolean"}},
+		"features": {
+			"$comment": "Settings from the configuration, by their names there",
+			"type": "object",
+			"startup": {"type": "string"},
+			"revert": {"type": "boolean"},
+			"hang_time": {"type": "integer"},
+			"relink_after_disc": {"type": "integer"},
+			"remote_commands": {"type": "boolean"},
+			"wait_for_clear": {"type": "boolean"},
+			"retained_commands": {"type": "boolean"},
+			"prefixed_commands": {"type": "boolean"},
+			"info_text": {"type": "boolean"},
+			"voice": {"type": "boolean"},
+			"aprs": {"type": "boolean"},
+			"gpsd": {"type": "boolean"}
+		},
+		"required": ["timestamp", "schema", "program", "version", "commit", "started", "callsign", "options", "features"]
 	}
 }
