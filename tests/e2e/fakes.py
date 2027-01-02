@@ -139,12 +139,13 @@ def packet_text(data):
 
 def free_ports(n):
     """n different free UDP ports. The sockets stay open until all are chosen, so the system
-    can't hand out the same port twice."""
+    can't hand out the same port twice. Free on every address, not only 127.0.0.1: the gateway
+    binds some of them on every interface, and that fails if the port is taken on any one."""
     socks = []
     try:
         for _ in range(n):
             s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            s.bind(("127.0.0.1", 0))
+            s.bind(("0.0.0.0", 0))
             socks.append(s)
         return [s.getsockname()[1] for s in socks]
     finally:
@@ -460,10 +461,25 @@ class MqttClient:
 class Gateway:
     """The real binary with a generated configuration. Use as a context manager."""
 
-    def __init__(self, binary, hosts, startup="", remote=True, voice=False, audio_dir="", extra=None,
-                 hosts2=None, revert=False, hang_time=240, mqtt_port=None):
+    # A port can be taken between choosing it and the gateway binding it. Then it is started again
+    # with other ports, this many times in all.
+    ATTEMPTS = 3
+
+    def __init__(self, binary, hosts, **settings):
         self.binary = binary
         self.dir = tempfile.mkdtemp(prefix="m17gw-e2e-")
+        self.hosts = hosts
+        self.settings = settings
+        self.mmdvm = None
+        self.proc = None
+        self.configure(**settings)
+
+    def configure(self, startup="", remote=True, voice=False, audio_dir="", extra=None,
+                  hosts2=None, revert=False, hang_time=240, mqtt_port=None):
+        """Chooses the ports and writes the configuration for them."""
+        hosts = self.hosts
+        if self.mmdvm is not None:
+            self.mmdvm.close()
         self.gateway_port, self.rpt_port, self.network_port, self.remote_port = free_ports(4)
         self.log_path = os.path.join(self.dir, "stdout.log")
         # Without a broker of the test's own the configuration has no [MQTT] section, like one
@@ -508,14 +524,23 @@ class Gateway:
                 f.write("\n")
 
         self.mmdvm = FakeMMDVM(self.gateway_port, self.rpt_port)
-        self.proc = None
 
     def __enter__(self):
-        self.log = open(self.log_path, "w")
         # E2E_EXEC runs the binary through another command, such as qemu-arm for a cross-compiled build
         wrapper = os.environ.get("E2E_EXEC", "").split()
-        self.proc = subprocess.Popen(wrapper + [self.binary, self.ini], stdout=self.log, stderr=subprocess.STDOUT)
-        time.sleep(0.3)
+        for attempt in range(self.ATTEMPTS):
+            self.log = open(self.log_path, "w")
+            self.proc = subprocess.Popen(wrapper + [self.binary, self.ini], stdout=self.log, stderr=subprocess.STDOUT)
+            time.sleep(0.3)
+            if self.proc.poll() is None or attempt == self.ATTEMPTS - 1:
+                break
+            self.log.flush()
+            with open(self.log_path) as f:
+                if "Cannot bind the UDP address, err: 98" not in f.read():
+                    break
+            # Stopped because a port was in use: again, with other ports
+            self.log.close()
+            self.configure(**self.settings)
         return self
 
     def __exit__(self, *exc):

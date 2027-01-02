@@ -1714,6 +1714,25 @@ class MqttTlsTest(MqttBase):
         self.assertIs(self.state("info")["features"]["tls"], False)
 
 
+class TestKitTest(GatewayTest):
+    """The test kit itself."""
+
+    # A port the kit chose is taken before the gateway binds it, here on another address, where
+    # only a gateway that binds every interface minds: the kit starts it again with other ports
+    def test_gateway_is_started_again_when_a_port_is_taken(self):
+        gw = Gateway(BINARY, hosts={"M17-M17": self.refl.port})
+        self.gateways.append(gw)
+        taken = gw.gateway_port
+        holder = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.addCleanup(holder.close)
+        holder.bind(("127.0.0.2", taken))
+        gw.__enter__()
+        self.assertIsNone(gw.proc.poll(), "the gateway isn't running")
+        self.assertNotEqual(gw.gateway_port, taken)
+        self.assertEqual(gw.command("status"), "m17:disc")
+        self.assertEqual(udp_listen_addresses(gw.gateway_port), {"0.0.0.0"})
+
+
 class SignalTest(GatewayTest):
     # SIGHUP restarts the gateway in the same process, reading the configuration again
     def test_sighup_restarts_and_relinks(self):
