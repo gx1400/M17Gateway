@@ -87,6 +87,24 @@ TEST(conf_defaults)
 	CHECK_EQ(conf.getGPSDPort(), std::string("2947"));
 }
 
+// RelinkAfterDisc is off unless set, including in the sample file
+TEST(conf_relink_after_disc)
+{
+	CTempFile none("[Network]\nHangTime=240\n");
+	CConf confNone(none.path());
+	CHECK(confNone.read());
+	CHECK_EQ(confNone.getNetworkRelinkAfterDisc(), 0U);
+
+	CTempFile set("[Network]\nRelinkAfterDisc=30\n");
+	CConf conf(set.path());
+	CHECK(conf.read());
+	CHECK_EQ(conf.getNetworkRelinkAfterDisc(), 30U);
+
+	CConf sample(SOURCE_DIR "/M17Gateway.ini");
+	CHECK(sample.read());
+	CHECK_EQ(sample.getNetworkRelinkAfterDisc(), 0U);
+}
+
 TEST(conf_missing_file)
 {
 	CConf conf("/nonexistent/M17Gateway.ini");
