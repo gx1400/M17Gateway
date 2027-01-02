@@ -109,14 +109,22 @@ class StartupTest(GatewayTest):
         self.assertEqual(gw.command("host"), 'm17:"NONE"')
         self.assertIsNone(self.refl.recv(0.5))
 
-    # Current behaviour, parity requirement 15: an unknown startup reflector is dropped without a
-    # word, and the gateway runs unlinked
+    # An unknown startup reflector is logged, and the gateway runs unlinked, as before
     def test_unknown_startup_reflector_runs_unlinked(self):
         gw = self.gateway(startup="M17-XXX_C")
         self.assertIsNone(self.refl.recv(1.0))
         self.assertEqual(gw.command("status"), "m17:disc")
         self.assertEqual(gw.command("host"), 'm17:"NONE"')
         self.assertIsNone(gw.proc.poll(), "the gateway exited")
+        gw.stop()
+        self.assertIn("M17-XXX C isn't in the hosts files", gw.output())
+
+    def test_startup_reflector_without_a_module_is_logged(self):
+        gw = self.gateway(startup="M17-M17_1")
+        self.assertIsNone(self.refl.recv(1.0))
+        self.assertEqual(gw.command("status"), "m17:disc")
+        gw.stop()
+        self.assertIn("has no module", gw.output())
 
     def test_conn_is_resent_until_answered(self):
         self.gateway(startup="M17-M17_C")

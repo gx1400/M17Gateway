@@ -451,8 +451,11 @@ int CM17Gateway::run()
 
 				if (voice != nullptr)
 					voice->linkedTo(m_reflector);
+			} else {
+				LogWarning("Not linking at startup: %s has no module (A to Z) in [Network] Startup", startupReflector.c_str());
 			}
 		} else {
+			LogWarning("Not linking at startup: %s isn't in the hosts files", startupReflector.c_str());
 			startupReflector.clear();
 		}
 	}
