@@ -85,6 +85,7 @@ struct M17Counters {
 	unsigned long long m_commandsAccepted;
 	unsigned long long m_commandsHeld;
 	unsigned long long m_commandsRefused;
+	unsigned long long m_textsSent;
 };
 
 class CM17Gateway

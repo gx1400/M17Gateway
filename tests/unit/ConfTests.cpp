@@ -222,6 +222,30 @@ TEST(conf_mqtt_discovery)
 	CHECK_EQ(conf.getMQTTDiscoveryPrefix(), std::string("ha"));
 }
 
+// The Text command is off unless asked for, and always has a limit on how often
+TEST(conf_remote_commands_text)
+{
+	CTempFile none("[General]\nCallsign=N1ADJ\n");
+	CConf conf1(none.path());
+	CHECK(conf1.read());
+	CHECK(!conf1.getRemoteCommandsText());
+	CHECK_EQ(conf1.getRemoteCommandsTextInterval(), 30U);
+	CHECK_EQ(conf1.getRemoteCommandsTextCAN(), 0U);
+
+	CTempFile set("[Remote Commands]\nText=1\nTextInterval=120\nTextCAN=7\n");
+	CConf conf2(set.path());
+	CHECK(conf2.read());
+	CHECK(conf2.getRemoteCommandsText());
+	CHECK_EQ(conf2.getRemoteCommandsTextInterval(), 120U);
+	CHECK_EQ(conf2.getRemoteCommandsTextCAN(), 7U);
+
+	CTempFile low("[Remote Commands]\nText=1\nTextInterval=0\nTextCAN=16\n");
+	CConf conf3(low.path());
+	CHECK(conf3.read());
+	CHECK_EQ(conf3.getRemoteCommandsTextInterval(), 5U);
+	CHECK_EQ(conf3.getRemoteCommandsTextCAN(), 0U);
+}
+
 // Without MQTT, APRS goes to this address and port over UDP
 TEST(conf_aprs_address)
 {
@@ -322,6 +346,7 @@ TEST(conf_remote_wait_for_clear)
 	CConf sample(SOURCE_DIR "/M17Gateway.ini");
 	CHECK(sample.read());
 	CHECK(!sample.getRemoteCommandsWaitForClear());
+	CHECK(!sample.getRemoteCommandsText());
 }
 
 TEST(conf_missing_file)

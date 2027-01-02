@@ -114,6 +114,9 @@ public:
 	unsigned short getRemoteCommandsPort() const;
 	std::string    getRemoteCommandsAddress() const;
 	bool           getRemoteCommandsWaitForClear() const;
+	bool           getRemoteCommandsText() const;
+	unsigned int   getRemoteCommandsTextInterval() const;
+	unsigned int   getRemoteCommandsTextCAN() const;
 
 private:
 	std::string  m_file;
@@ -192,6 +195,9 @@ private:
 	unsigned short m_remoteCommandsPort;
 	std::string    m_remoteCommandsAddress;
 	bool           m_remoteCommandsWaitForClear;
+	bool           m_remoteCommandsText;
+	unsigned int   m_remoteCommandsTextInterval;
+	unsigned int   m_remoteCommandsTextCAN;
 };
 
 #endif
