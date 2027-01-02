@@ -82,8 +82,11 @@ TEST(conf_defaults)
 	CHECK_EQ(conf.getVoiceLanguage(), std::string("en_GB"));
 	CHECK(!conf.getRemoteCommandsEnabled());
 	CHECK_EQ(conf.getRemoteCommandsPort(), (unsigned short)6076U);
-	CHECK_EQ(conf.getAPRSAddress(), std::string("127.0.0.1"));
-	CHECK_EQ(conf.getAPRSPort(), 8673U);
+	CHECK_EQ(conf.getMQTTAddress(), std::string("127.0.0.1"));
+	CHECK_EQ(conf.getMQTTPort(), (unsigned short)1883U);
+	CHECK_EQ(conf.getMQTTKeepalive(), 60U);
+	CHECK(!conf.getMQTTAuthEnabled());
+	CHECK_EQ(conf.getMQTTName(), std::string("m17-gateway"));
 	CHECK_EQ(conf.getGPSDPort(), std::string("2947"));
 }
 

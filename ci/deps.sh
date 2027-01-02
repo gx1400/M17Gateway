@@ -19,13 +19,13 @@ set -euo pipefail
 arch=${1:?usage: ci/deps.sh <amd64|arm64|armhf>}
 host=$(dpkg --print-architecture)
 
-packages=(build-essential git ca-certificates python3 file)
+packages=(build-essential git ca-certificates python3 file nlohmann-json3-dev)
 
 if [ "$arch" = "$host" ]; then
-	packages+=(libgps-dev)
+	packages+=(libgps-dev libmosquitto-dev)
 else
 	dpkg --add-architecture "$arch"
-	packages+=("crossbuild-essential-$arch" "libc6:$arch" "libstdc++6:$arch" "libgps-dev:$arch" qemu-user)
+	packages+=("crossbuild-essential-$arch" "libc6:$arch" "libstdc++6:$arch" "libgps-dev:$arch" "libmosquitto-dev:$arch" qemu-user)
 fi
 
 apt-get update

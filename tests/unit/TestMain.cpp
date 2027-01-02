@@ -39,8 +39,8 @@ int main(int argc, char** argv)
 {
 	const char* filter = (argc > 1) ? argv[1] : nullptr;
 
-	// No log file, and nothing on the console
-	::LogInitialise(false, ".", "unit-tests", 0U, 0U, false);
+	// No log file, nothing on the console, and no MQTT
+	::LogInitialise(false, ".", "unit-tests", 0U, 0U, false, 0U);
 
 	unsigned int run = 0U, failed = 0U;
 	for (const CTestCase& test : testCases()) {

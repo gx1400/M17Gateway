@@ -33,8 +33,8 @@ case "$arch" in
 esac
 
 case "$variant" in
-	plain) cflags="";           libs="-lpthread" ;;
-	gpsd)  cflags="-DUSE_GPSD"; libs="-lpthread -lgps" ;;
+	plain) cflags="";           libs="-lpthread -lmosquitto" ;;
+	gpsd)  cflags="-DUSE_GPSD"; libs="-lpthread -lgps -lmosquitto" ;;
 	*) echo "ci/build.sh: unknown variant $variant" >&2; exit 2 ;;
 esac
 
