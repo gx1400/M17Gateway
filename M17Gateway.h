@@ -89,6 +89,14 @@ private:
 	CTimer           m_probeTimer;
 	std::mutex       m_commandMutex;
 	std::deque<MQTTCommand> m_commands;
+	// What <Name>/state/link says: the last link message, the state it amounts to and since when,
+	// and the remote command being held for a clear channel, if one is
+	std::string      m_linkMessage;
+	std::string      m_linkState;
+	std::string      m_linkSince;
+	std::string      m_held;
+	std::string      m_started;
+	unsigned int     m_mqttConnects;
 
 	void createGPS();
 
@@ -112,6 +120,10 @@ private:
 	// MQTT
 	void writeJSONStatus(const std::string& message);
 	void writeJSONLink(const std::string& action, const std::string& reason);
+	// The retained state, on <Name>/state/link and <Name>/state/info
+	void writeStateLink();
+	void writeStateInfo();
+	void setHeld(const std::string& command);
 	void queueCommand(const unsigned char* command, unsigned int length, bool retained);
 	bool nextCommand(MQTTCommand& command);
 	static void onCommand(const unsigned char* command, unsigned int length, bool retained);

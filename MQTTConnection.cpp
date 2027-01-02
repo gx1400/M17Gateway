@@ -47,7 +47,8 @@ m_connected(false),
 m_availTopic(),
 m_online(),
 m_offline(),
-m_saidOffline(false)
+m_saidOffline(false),
+m_connects(0U)
 {
 	assert(!host.empty());
 	assert(port > 0U);
@@ -187,6 +188,11 @@ bool CMQTTConnection::publishOffline()
 	return publish(m_availTopic.c_str(), m_offline, true, MQTT_QOS::AT_LEAST_ONCE);
 }
 
+unsigned int CMQTTConnection::connects() const
+{
+	return m_connects;
+}
+
 void CMQTTConnection::close()
 {
 	if (m_mosq != nullptr) {
@@ -220,6 +226,8 @@ void CMQTTConnection::onConnect(mosquitto* mosq, void* obj, int rc)
 		p->m_saidOffline = false;
 		p->publish(p->m_availTopic.c_str(), p->m_online, true, MQTT_QOS::AT_LEAST_ONCE);
 	}
+
+	p->m_connects++;
 
 	for (std::vector<std::pair<std::string, MQTT_CALLBACK>>::const_iterator it = p->m_subs.cbegin(); it != p->m_subs.cend(); ++it) {
 		std::string topic = (*it).first;

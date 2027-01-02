@@ -69,6 +69,27 @@ static CM17Gateway* m_gateway = nullptr;
 // Defined in Log.cpp, so log lines can also be published
 extern CMQTTConnection* m_mqtt;
 
+#if !defined(NO_MQTT)
+// The version of the messages on the topics that M17Gateway adds to G4KLX's: raised when a field
+// changes its meaning or goes, not when one is added
+const unsigned int MQTT_SCHEMA = 1U;
+
+// {"<key>": body} on <Name>/<topic>
+static void publishObject(const std::string& name, const std::string& topic, const std::string& key, nlohmann::json& body, bool retain, MQTT_QOS qos)
+{
+	if (m_mqtt == nullptr)
+		return;
+
+	body["schema"] = MQTT_SCHEMA;
+
+	nlohmann::json top;
+	top[key] = body;
+
+	std::string full = name + "/" + topic;
+	m_mqtt->publish(full.c_str(), top.dump(), retain, qos);
+}
+#endif
+
 // Probing a reflector with a packet to PARROT, to find whether it uses the legacy protocol
 const unsigned int PROBE_TIMEOUT = 1500U;	// Milliseconds to wait for each reply, about ten times a normal reply
 const unsigned int PROBE_TRIES   = 3U;
@@ -155,7 +176,15 @@ m_legacy(false),
 m_probe(nullptr),
 m_probeLength(0U),
 m_probeTries(0U),
-m_probeTimer(1000U, 0U, PROBE_TIMEOUT)
+m_probeTimer(1000U, 0U, PROBE_TIMEOUT),
+m_commandMutex(),
+m_commands(),
+m_linkMessage(),
+m_linkState(),
+m_linkSince(),
+m_held(),
+m_started(),
+m_mqttConnects(0U)
 {
 	CUDPSocket::startup();
 
@@ -547,6 +576,8 @@ int CM17Gateway::run()
 	CStopWatch stopWatch;
 	stopWatch.start();
 
+	m_started = CUtils::createTimestamp();
+
 	LogMessage("M17Gateway-%s is starting", VERSION);
 	LogMessage("Built %s %s (GitID #%.7s)", __TIME__, __DATE__, gitversion);
 	writeJSONStatus("M17Gateway is starting");
@@ -695,18 +726,27 @@ int CM17Gateway::run()
 					LogMessage("Remote command \"%s\" replaced by a newer one", heldCommand.c_str());
 				heldCommand = command;
 				heldVia     = via;
+				setHeld(heldCommand);
 				LogMessage("Remote command \"%s\"%s held until the channel is clear", heldCommand.c_str(), heldVia.c_str());
 				return "";
 			}
 
 			// Acted on now, so it replaces a held one
 			heldCommand.clear();
+			setHeld("");
 		}
 
 		return processCommand(command, via);
 	};
 
 	while (!m_killed) {
+		// At every connect to the broker, which may have restarted and forgotten it, the state again
+		if (m_mqtt != nullptr && m_mqtt->connects() != m_mqttConnects) {
+			m_mqttConnects = m_mqtt->connects();
+			writeStateInfo();
+			writeStateLink();
+		}
+
 		M17NET_STATUS netStatus = m_network->getStatus();
 
 		switch (m_status) {
@@ -1135,6 +1175,7 @@ int CM17Gateway::run()
 			LogMessage("The channel is clear, acting on remote command \"%s\"%s", heldCommand.c_str(), heldVia.c_str());
 			std::string held = heldCommand;
 			heldCommand.clear();
+			setHeld("");
 			processCommand(held, heldVia);
 		}
 
@@ -1362,8 +1403,110 @@ void CM17Gateway::writeJSONLink(const std::string& action, const std::string& re
 
 	json["protocol"] = "m17";
 
+	// What the message leaves the link as. A failed attempt ("failed", "timer") is tried again.
+	std::string state;
+	if (action == "linking")
+		state = (reason == "established") ? "linked" : "linking";
+	else if (action == "relinking")
+		state = "linking";
+	else if (action == "unlinked")
+		state = "unlinked";
+	else if (reason == "rejected")
+		state = "refused";
+	else if (reason == "timer")
+		state = "linking";
+	else
+		state = "failed";
+
+	if (state != m_linkState) {
+		m_linkState = state;
+		m_linkSince = json["timestamp"].get<std::string>();
+	}
+
+	m_linkMessage = json.dump();
+
 	WriteJSON("link", json, true);
+
+	writeStateLink();
 #endif
+}
+
+// <Name>/state/link, retained: the last link message, with the state it amounts to (linked, linking,
+// unlinked, failed or refused), since when, and a remote command held for a clear channel. The whole
+// state each time, so one message is enough to know it, and a repeat does no harm. m17-gateway
+// publishes its link message on the same topic.
+void CM17Gateway::writeStateLink()
+{
+#if !defined(NO_MQTT)
+	if (m_mqtt == nullptr || m_linkMessage.empty())
+		return;
+
+	nlohmann::json json = nlohmann::json::parse(m_linkMessage);
+
+	json["state"] = m_linkState;
+	json["since"] = m_linkSince;
+
+	if (!m_held.empty())
+		json["held_command"] = m_held;
+
+	publishObject(m_conf.getMQTTName(), "state/link", "link", json, true, MQTT_QOS::AT_LEAST_ONCE);
+#endif
+}
+
+// <Name>/state/info, retained: what is running, and which of its optional parts are on
+void CM17Gateway::writeStateInfo()
+{
+#if !defined(NO_MQTT)
+	if (m_mqtt == nullptr)
+		return;
+
+	nlohmann::json json;
+
+	json["timestamp"] = CUtils::createTimestamp();
+	json["program"]   = "M17Gateway";
+	json["version"]   = VERSION;
+	json["commit"]    = std::string(gitversion).substr(0U, 7U);
+	json["built"]     = std::string(__DATE__) + " " + __TIME__;
+	json["started"]   = m_started;
+	json["callsign"]  = m_conf.getCallsign();
+	json["suffix"]    = m_conf.getSuffix();
+
+	nlohmann::json options;
+#if defined(USE_GPSD)
+	options["gpsd"] = true;
+#else
+	options["gpsd"] = false;
+#endif
+	json["options"] = options;
+
+	nlohmann::json features;
+	features["startup"]           = m_conf.getNetworkStartup();
+	features["revert"]            = m_conf.getNetworkRevert();
+	features["hang_time"]         = m_conf.getNetworkHangTime();
+	features["relink_after_disc"] = m_conf.getNetworkRelinkAfterDisc();
+	features["remote_commands"]   = m_conf.getRemoteCommandsEnabled();
+	features["wait_for_clear"]    = m_conf.getRemoteCommandsWaitForClear();
+	features["retained_commands"] = m_conf.getMQTTRetainedCommands();
+	features["prefixed_commands"] = m_conf.getPrefixedCommands();
+	features["info_text"]         = m_conf.getInfoText();
+	features["voice"]             = m_conf.getVoiceEnabled();
+	features["aprs"]              = m_conf.getAPRSEnabled();
+	features["gpsd"]              = m_conf.getGPSDEnabled();
+	json["features"] = features;
+
+	publishObject(m_conf.getMQTTName(), "state/info", "info", json, true, MQTT_QOS::AT_LEAST_ONCE);
+#endif
+}
+
+// A Reflector command held until the channel is clear, or none: it shows in the link state
+void CM17Gateway::setHeld(const std::string& command)
+{
+	if (command == m_held)
+		return;
+
+	m_held = command;
+
+	writeStateLink();
 }
 
 // MQTT messages arrive on the MQTT thread, so commands are queued for the main loop

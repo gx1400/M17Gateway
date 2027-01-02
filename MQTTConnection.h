@@ -30,6 +30,7 @@ public:
 	bool publish(const char*, const char*, bool = false) { return false; }
 	bool publish(const char*, const std::string&, bool = false) { return false; }
 	bool publishOffline() { return false; }
+	unsigned int connects() const { return 0U; }
 	void close() {}
 };
 
@@ -37,6 +38,7 @@ public:
 
 #include <mosquitto.h>
 
+#include <atomic>
 #include <vector>
 #include <string>
 
@@ -71,6 +73,10 @@ public:
 	// Publishes offline, for an orderly stop, when the broker doesn't. close() does it if it wasn't done.
 	bool publishOffline();
 
+	// How many times the connection to the broker has been made. A broker that restarted has forgotten
+	// what it retained, so when this changes, whatever is retained wants publishing again.
+	unsigned int connects() const;
+
 	void close();
 
 private:
@@ -89,6 +95,7 @@ private:
 	std::string    m_online;
 	std::string    m_offline;
 	bool           m_saidOffline;
+	std::atomic<unsigned int> m_connects;
 
 	static void onConnect(mosquitto* mosq, void* obj, int rc);
 	static void onSubscribe(mosquitto* mosq, void* obj, int mid, int qosCount, const int* grantedQOS);
