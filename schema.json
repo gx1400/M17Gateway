@@ -1,5 +1,5 @@
 {
-	"$comment": "Published on <Name>/json. The status and link objects follow G4KLX's gateway programs (YSFGateway, P25Gateway, NXDNGateway). M17 adds the module field and the rejected and shutdown reasons. A completed link is action linking with reason established. The link object is retained.",
+	"$comment": "Published on <Name>/json. The status and link objects follow G4KLX's gateway programs (YSFGateway, P25Gateway, NXDNGateway). M17 adds the module field and the rejected and shutdown reasons. A completed link is action linking with reason established. The link object is retained. Not JSON: <Name>/availability carries the text online or offline, retained, and offline is also the connection's last will.",
 
 	"$defs": {
 		"timestamp": {"type": "string"},
@@ -7,6 +7,7 @@
 		"module": {"type": "string", "pattern": "^[A-Z]$"},
 		"action": {"type": "string", "enum": ["linking", "unlinked", "failed", "relinking"]},
 		"protocol": {"type": "string", "enum": ["m17"]},
+		"schema": {"$comment": "On the topics M17Gateway adds to G4KLX's. Raised when a field changes its meaning or goes, not when one is added.", "type": "integer", "enum": [1]},
 		"reason": {"type": "string", "enum": ["user", "timer", "remote", "startup", "established", "rejected", "shutdown"]}
 	},
 
@@ -26,5 +27,119 @@
 		"module": {"$ref": "#/$defs/module"},
 		"protocol": {"$ref": "#/$defs/protocol"},
 		"required": ["timestamp", "action", "protocol"]
+	},
+
+	"state/link": {
+		"$comment": "Published on <Name>/state/link as {\"link\": {...}}, retained, at every change and again at every connect to the broker. The link object above as it was last published, with what it amounts to. Always the whole state. m17-gateway publishes its link object on the same topic.",
+		"type": "object",
+		"timestamp": {"$ref": "#/$defs/timestamp"},
+		"action": {"$ref": "#/$defs/action"},
+		"reason": {"$ref": "#/$defs/reason"},
+		"reflector": {"$ref": "#/$defs/reflector"},
+		"module": {"$ref": "#/$defs/module"},
+		"protocol": {"$ref": "#/$defs/protocol"},
+		"schema": {"$ref": "#/$defs/schema"},
+		"state": {"type": "string", "enum": ["linked", "linking", "unlinked", "failed", "refused"]},
+		"since": {"$comment": "When state last changed", "$ref": "#/$defs/timestamp"},
+		"held_command": {"$comment": "A Reflector command waiting for a clear channel ([Remote Commands] WaitForClear), when there is one", "type": "string"},
+		"required": ["timestamp", "action", "protocol", "schema", "state", "since"]
+	},
+
+	"event/link": {
+		"$comment": "Published on <Name>/event/link as {\"link\": {...}}, not retained, once for each change of the link, and for each attempt to link that failed.",
+		"type": "object",
+		"timestamp": {"$ref": "#/$defs/timestamp"},
+		"schema": {"$ref": "#/$defs/schema"},
+		"state": {"$comment": "The state afterwards, as in state/link", "type": "string", "enum": ["linked", "linking", "unlinked", "failed", "refused"]},
+		"cause": {
+			"$comment": "startup: [Network] Startup. command: a remote command. rf: a radio. accepted: the reflector's ACKN. nack: its NACK. disc: its DISC. timeout: no answer to linking, tried again. lost: nothing heard from the reflector, linking again. relink_after_disc: [Network] RelinkAfterDisc. inactivity: [Network] Revert and HangTime. shutdown: the gateway stopping.",
+			"type": "string",
+			"enum": ["startup", "command", "rf", "accepted", "nack", "disc", "timeout", "lost", "relink_after_disc", "inactivity", "shutdown"]
+		},
+		"by": {"$comment": "For command: udp or mqtt. For rf: the callsign that sent it.", "type": "string"},
+		"reflector": {"$comment": "The reflector the event is about, also when it is the one just left", "$ref": "#/$defs/reflector"},
+		"module": {"$ref": "#/$defs/module"},
+		"required": ["timestamp", "schema", "state", "cause"]
+	},
+
+	"event/stream": {
+		"$comment": "Published on <Name>/event/stream as {\"stream\": {...}}, not retained, with [MQTT] StreamEvents=1, when a stream from the reflector ends. source, src_callsign and duration are as in m17-gateway's M17 message.",
+		"type": "object",
+		"timestamp": {"$ref": "#/$defs/timestamp"},
+		"schema": {"$ref": "#/$defs/schema"},
+		"source": {"type": "string", "enum": ["network"]},
+		"src_callsign": {"type": "string"},
+		"reflector": {"$ref": "#/$defs/reflector"},
+		"module": {"$ref": "#/$defs/module"},
+		"duration": {"$comment": "Seconds, from the first frame received to the last", "type": "number"},
+		"frames": {"$comment": "Frames received", "type": "integer"},
+		"frames_missing": {"$comment": "Frames that didn't come, by the gaps in the frame numbers. Frames before the first one received, or after the last, can't be known.", "type": "integer"},
+		"complete": {"$comment": "Whether the stream's last frame came. If not, the stream was ended by the next one or by a second of silence.", "type": "boolean"},
+		"required": ["timestamp", "schema", "source", "src_callsign", "duration", "frames", "frames_missing", "complete"]
+	},
+
+	"telemetry": {
+		"$comment": "Published on <Name>/telemetry as {\"telemetry\": {...}}, not retained, every [MQTT] Telemetry seconds. Apart from the timestamp, numbers only. Counters count from the start of the program and never go back while it runs; uptime going back means it restarted. No callsigns.",
+		"type": "object",
+		"timestamp": {"$ref": "#/$defs/timestamp"},
+		"schema": {"$ref": "#/$defs/schema"},
+		"uptime": {"$comment": "Gauge, seconds the program has run", "type": "integer"},
+		"linked": {"$comment": "Gauge, 1 when linked to a reflector and 0 when not", "type": "integer", "enum": [0, 1]},
+		"link_uptime": {"$comment": "Gauge, seconds since the reflector accepted the link, 0 when not linked", "type": "integer"},
+		"link_attempts": {"$comment": "Counter, times a reflector was asked for a link, whatever the cause", "type": "integer"},
+		"link_accepted": {"$comment": "Counter, links the reflector accepted", "type": "integer"},
+		"link_refused": {"$comment": "Counter, links the reflector refused (NACK)", "type": "integer"},
+		"link_timeouts": {"$comment": "Counter, attempts the reflector didn't answer", "type": "integer"},
+		"link_lost": {"$comment": "Counter, links given up because the reflector went quiet", "type": "integer"},
+		"link_disconnects": {"$comment": "Counter, links the reflector ended (DISC)", "type": "integer"},
+		"rf_frames": {"$comment": "Counter, stream frames from the repeater", "type": "integer"},
+		"rf_streams": {"$comment": "Counter, streams from the repeater", "type": "integer"},
+		"rf_packets": {"$comment": "Counter, packets from the repeater", "type": "integer"},
+		"net_frames": {"$comment": "Counter, stream frames from the reflector", "type": "integer"},
+		"net_streams": {"$comment": "Counter, streams from the reflector", "type": "integer"},
+		"net_packets": {"$comment": "Counter, packets from the reflector", "type": "integer"},
+		"net_frames_missing": {"$comment": "Counter, stream frames the reflector's streams should have had and didn't, by the gaps in the frame numbers. Against net_frames it is the loss on the way from the reflector.", "type": "integer"},
+		"commands_accepted": {"$comment": "Counter, remote commands acted on or answered, over UDP and MQTT", "type": "integer"},
+		"commands_held": {"$comment": "Counter, Reflector commands put on hold for a clear channel. One that is then acted on is counted as accepted as well.", "type": "integer"},
+		"commands_refused": {"$comment": "Counter, remote commands not known, too long, or retained and ignored", "type": "integer"},
+		"hosts": {"$comment": "Gauge, reflectors read from the hosts files", "type": "integer"},
+		"hosts_age": {"$comment": "Gauge, seconds since the hosts files were read", "type": "integer"},
+		"mqtt_connects": {"$comment": "Counter, connects to the broker. More than 1 means the connection was lost and made again.", "type": "integer"},
+		"required": ["timestamp", "schema", "uptime", "linked"]
+	},
+
+	"state/info": {
+		"$comment": "Published on <Name>/state/info as {\"info\": {...}}, retained, at every connect to the broker.",
+		"type": "object",
+		"timestamp": {"$ref": "#/$defs/timestamp"},
+		"schema": {"$ref": "#/$defs/schema"},
+		"program": {"type": "string", "enum": ["M17Gateway"]},
+		"version": {"type": "string"},
+		"commit": {"type": "string"},
+		"built": {"type": "string"},
+		"started": {"$ref": "#/$defs/timestamp"},
+		"callsign": {"type": "string"},
+		"suffix": {"type": "string"},
+		"options": {"$comment": "What the program was built with", "type": "object", "gpsd": {"type": "boolean"}},
+		"features": {
+			"$comment": "Settings from the configuration, by their names there",
+			"type": "object",
+			"startup": {"type": "string"},
+			"revert": {"type": "boolean"},
+			"hang_time": {"type": "integer"},
+			"relink_after_disc": {"type": "integer"},
+			"remote_commands": {"type": "boolean"},
+			"wait_for_clear": {"type": "boolean"},
+			"retained_commands": {"type": "boolean"},
+			"prefixed_commands": {"type": "boolean"},
+			"info_text": {"type": "boolean"},
+			"voice": {"type": "boolean"},
+			"aprs": {"type": "boolean"},
+			"gpsd": {"type": "boolean"},
+			"telemetry": {"type": "integer"},
+			"stream_events": {"type": "boolean"},
+			"tls": {"type": "boolean"}
+		},
+		"required": ["timestamp", "schema", "program", "version", "commit", "started", "callsign", "options", "features"]
 	}
 }

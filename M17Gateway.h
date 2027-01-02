@@ -51,6 +51,37 @@ enum class M17_STATUS {
 	ECHO
 };
 
+// A remote command is at most this long: a UDP one is read into a buffer this size, and one over MQTT
+// that is longer is refused
+const unsigned int REMOTE_COMMAND_MAX_LENGTH = 99U;
+
+// A command as it arrived over MQTT. One that is too long is queued without its text.
+struct MQTTCommand {
+	std::string  m_text;
+	unsigned int m_length;
+	bool         m_retained;
+};
+
+// Counted from the start and never reset, for the telemetry message
+struct M17Counters {
+	unsigned long long m_linkAttempts;
+	unsigned long long m_linkAccepted;
+	unsigned long long m_linkRefused;
+	unsigned long long m_linkTimeouts;
+	unsigned long long m_linkLost;
+	unsigned long long m_linkDisconnects;
+	unsigned long long m_rfFrames;
+	unsigned long long m_rfStreams;
+	unsigned long long m_rfPackets;
+	unsigned long long m_netFrames;
+	unsigned long long m_netStreams;
+	unsigned long long m_netPackets;
+	unsigned long long m_netFramesMissing;
+	unsigned long long m_commandsAccepted;
+	unsigned long long m_commandsHeld;
+	unsigned long long m_commandsRefused;
+};
+
 class CM17Gateway
 {
 public:
@@ -77,7 +108,18 @@ private:
 	unsigned int     m_probeTries;
 	CTimer           m_probeTimer;
 	std::mutex       m_commandMutex;
-	std::deque<std::string> m_commands;
+	std::deque<MQTTCommand> m_commands;
+	// What <Name>/state/link says: the last link message, the state it amounts to and since when,
+	// and the remote command being held for a clear channel, if one is
+	std::string      m_linkMessage;
+	std::string      m_linkState;
+	std::string      m_linkSince;
+	std::string      m_held;
+	std::string      m_started;
+	unsigned int     m_mqttConnects;
+	M17Counters      m_counters;
+	time_t           m_startTime;
+	time_t           m_linkedTime;
 
 	void createGPS();
 
@@ -100,10 +142,20 @@ private:
 
 	// MQTT
 	void writeJSONStatus(const std::string& message);
-	void writeJSONLink(const std::string& action, const std::string& reason);
-	void queueCommand(const std::string& command);
-	bool nextCommand(std::string& command);
-	static void onCommand(const unsigned char* command, unsigned int length);
+	void writeJSONLink(const std::string& action, const std::string& reason, const std::string& cause, const std::string& by = "");
+	// The retained state, on <Name>/state/link and <Name>/state/info
+	void writeStateLink();
+	void writeStateInfo();
+	void setHeld(const std::string& command);
+	// The counters and a few gauges, on <Name>/telemetry
+	void writeTelemetry(unsigned int hosts, unsigned int hostsAge);
+	// A stream from the reflector that has ended, on <Name>/event/stream
+	void writeStreamEvent(const std::string& src, unsigned int ms, unsigned int frames, unsigned int missing, bool complete);
+	// Whether the stream frame starts a stream, given the last one's id and whether it is still going
+	static bool startsStream(const unsigned char* frame, uint16_t& id, bool& open);
+	void queueCommand(const unsigned char* command, unsigned int length, bool retained);
+	bool nextCommand(MQTTCommand& command);
+	static void onCommand(const unsigned char* command, unsigned int length, bool retained);
 };
 
 #endif

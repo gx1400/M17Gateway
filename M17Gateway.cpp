@@ -69,6 +69,28 @@ static CM17Gateway* m_gateway = nullptr;
 // Defined in Log.cpp, so log lines can also be published
 extern CMQTTConnection* m_mqtt;
 
+#if !defined(NO_MQTT)
+// The version of the messages on the topics that M17Gateway adds to G4KLX's: raised when a field
+// changes its meaning or goes, not when one is added
+const unsigned int MQTT_SCHEMA = 1U;
+
+
+// {"<key>": body} on <Name>/<topic>
+static void publishObject(const std::string& name, const std::string& topic, const std::string& key, nlohmann::json& body, bool retain, MQTT_QOS qos)
+{
+	if (m_mqtt == nullptr)
+		return;
+
+	body["schema"] = MQTT_SCHEMA;
+
+	nlohmann::json top;
+	top[key] = body;
+
+	std::string full = name + "/" + topic;
+	m_mqtt->publish(full.c_str(), top.dump(), retain, qos);
+}
+#endif
+
 // Probing a reflector with a packet to PARROT, to find whether it uses the legacy protocol
 const unsigned int PROBE_TIMEOUT = 1500U;	// Milliseconds to wait for each reply, about ten times a normal reply
 const unsigned int PROBE_TRIES   = 3U;
@@ -155,7 +177,18 @@ m_legacy(false),
 m_probe(nullptr),
 m_probeLength(0U),
 m_probeTries(0U),
-m_probeTimer(1000U, 0U, PROBE_TIMEOUT)
+m_probeTimer(1000U, 0U, PROBE_TIMEOUT),
+m_commandMutex(),
+m_commands(),
+m_linkMessage(),
+m_linkState(),
+m_linkSince(),
+m_held(),
+m_started(),
+m_mqttConnects(0U),
+m_counters(),
+m_startTime(0),
+m_linkedTime(0)
 {
 	CUDPSocket::startup();
 
@@ -471,11 +504,17 @@ int CM17Gateway::run()
 #if defined(NO_MQTT)
 		LogWarning("[MQTT] is enabled, but this M17Gateway was built without MQTT (make MQTT=0), continuing without it");
 #else
-		std::vector<std::pair<std::string, void (*)(const unsigned char*, unsigned int)>> subscriptions;
+		std::vector<std::pair<std::string, MQTT_CALLBACK>> subscriptions;
 		if (m_conf.getRemoteCommandsEnabled())
 			subscriptions.push_back(std::make_pair("command", CM17Gateway::onCommand));
 
 		m_mqtt = new CMQTTConnection(m_conf.getMQTTAddress(), m_conf.getMQTTPort(), m_conf.getMQTTName(), m_conf.getMQTTAuthEnabled(), m_conf.getMQTTUsername(), m_conf.getMQTTPassword(), subscriptions, m_conf.getMQTTKeepalive());
+		// <Name>/availability says online, retained, while the gateway is connected to the broker, and
+		// offline once it has stopped or the broker has lost it
+		m_mqtt->setAvailability("availability", "online", "offline");
+		// For a broker that isn't on this machine
+		if (m_conf.getMQTTTLSEnabled())
+			m_mqtt->setTLS(m_conf.getMQTTCAFile());
 		ret = m_mqtt->open();
 		if (!ret) {
 			delete m_mqtt;
@@ -531,6 +570,7 @@ int CM17Gateway::run()
 	// With [Remote Commands] WaitForClear, a remote link change waits until nothing has been
 	// heard, relayed or sent for a second, so it doesn't cut a call off. The latest one wins.
 	bool waitForClear = m_conf.getRemoteCommandsWaitForClear();
+	bool retainedCommands = m_conf.getMQTTRetainedCommands();
 	CTimer activity(1000U, 1U);
 	std::string heldCommand;
 	std::string heldVia;
@@ -542,6 +582,42 @@ int CM17Gateway::run()
 
 	CStopWatch stopWatch;
 	stopWatch.start();
+
+	m_started = CUtils::createTimestamp();
+	::time(&m_startTime);
+
+	// The counters and a few gauges on <Name>/telemetry, every so many seconds. Not retained, and
+	// numbers only, with no callsigns: for graphs and alarms, not for reading.
+	CTimer telemetryTimer(1000U, m_conf.getMQTTTelemetry());
+	if (m_mqtt != nullptr && m_conf.getMQTTTelemetry() > 0U)
+		telemetryTimer.start();
+
+	// To tell where one stream ends and the next begins, each way
+	uint16_t rfStreamId = 0U, netStreamId = 0U;
+	bool rfStreamOpen = false, netStreamOpen = false;
+
+	// The stream from the reflector that is going: who it is from, its frames, and the frames that
+	// didn't come, by the gaps in the frame numbers. It ends with its last frame, or, that being
+	// lost, with the next stream or a second of silence.
+	bool streamEvents = m_conf.getMQTTStreamEvents();
+	std::string netSource;
+	unsigned int netFrames = 0U, netMissing = 0U, netLastMS = 0U;
+	uint16_t netExpected = 0U;
+	CStopWatch netWatch;
+	CTimer netStreamTimer(1000U, 1U);
+
+	auto endNetStream = [&](bool complete) {
+		if (netFrames == 0U)
+			return;
+
+		if (streamEvents)
+			writeStreamEvent(netSource, netLastMS + M17_FRAME_TIME, netFrames, netMissing, complete);
+
+		netFrames     = 0U;
+		netMissing    = 0U;
+		netStreamOpen = false;
+		netStreamTimer.stop();
+	};
 
 	LogMessage("M17Gateway-%s is starting", VERSION);
 	LogMessage("Built %s %s (GitID #%.7s)", __TIME__, __DATE__, gitversion);
@@ -571,7 +647,7 @@ int CM17Gateway::run()
 
 				m_status = m_oldStatus = M17_STATUS::LINKING;
 				m_network->link(m_reflector, m_addr, m_addrLen, m_module);
-				writeJSONLink("linking", "startup");
+				writeJSONLink("linking", "startup", "startup");
 
 				if (voice != nullptr)
 					voice->linkedTo(m_reflector);
@@ -588,7 +664,7 @@ int CM17Gateway::run()
 
 	// The link message is retained, so say so when there is no startup reflector rather than leave an old one standing
 	if (m_status == M17_STATUS::NOTLINKED)
-		writeJSONLink("unlinked", "startup");
+		writeJSONLink("unlinked", "startup", "startup");
 
 	if (voice != nullptr)
 		voice->start();
@@ -599,6 +675,11 @@ int CM17Gateway::run()
 		command.erase(command.find_last_not_of(" \t\r\n") + 1U);
 
 		if (command.compare(0U, 9U, "Reflector") == 0) {
+			m_counters.m_commandsAccepted++;
+
+			// For the link event: how the command came
+			const std::string by = via.empty() ? "udp" : "mqtt";
+
 			std::string reflector = CM17Utils::reflectorName((command.length() > 10U) ? command.substr(10U) : "");
 
 			// As for RF: the current reflector again when not linked to it.
@@ -626,7 +707,7 @@ int CM17Gateway::run()
 
 						m_status = m_oldStatus = M17_STATUS::LINKING;
 						m_network->link(m_reflector, m_addr, m_addrLen, m_module);
-						writeJSONLink("linking", "remote");
+						writeJSONLink("linking", "remote", "command", by);
 
 						if (voice != nullptr) {
 							voice->linkedTo(m_reflector);
@@ -641,7 +722,7 @@ int CM17Gateway::run()
 						m_reflector.clear();
 						if (m_status == M17_STATUS::LINKED || m_status == M17_STATUS::LINKING) {
 							m_status = m_oldStatus = M17_STATUS::UNLINKING;
-							writeJSONLink("unlinked", "remote");
+							writeJSONLink("unlinked", "remote", "command", by);
 						}
 
 						if (voice != nullptr) {
@@ -653,7 +734,7 @@ int CM17Gateway::run()
 					m_reflector.clear();
 					if (m_status == M17_STATUS::LINKED || m_status == M17_STATUS::LINKING) {
 						m_status = m_oldStatus = M17_STATUS::UNLINKING;
-						writeJSONLink("unlinked", "remote");
+						writeJSONLink("unlinked", "remote", "command", by);
 
 						if (voice != nullptr) {
 							voice->unlinked();
@@ -667,12 +748,15 @@ int CM17Gateway::run()
 
 			return "";
 		} else if (command.compare(0U, 6U, "status") == 0) {
+			m_counters.m_commandsAccepted++;
 			return std::string("m17:") + ((m_network == nullptr) ? "n/a" : ((m_network->getStatus() == M17NET_STATUS::LINKED) ? "conn" : "disc"));
 		} else if (command.compare(0U, 4U, "host") == 0) {
+			m_counters.m_commandsAccepted++;
 			std::string ref(m_reflector);
 			std::replace(ref.begin(), ref.end(), ' ', '_');
 			return std::string("m17:\"") + (((m_network == nullptr) || (ref.length() == 0)) ? "NONE" : ref) + "\"";
 		} else {
+			m_counters.m_commandsRefused++;
 			CUtils::dump("Invalid remote command received", (const unsigned char*)command.c_str(), (unsigned int)command.length());
 			return "";
 		}
@@ -691,18 +775,28 @@ int CM17Gateway::run()
 					LogMessage("Remote command \"%s\" replaced by a newer one", heldCommand.c_str());
 				heldCommand = command;
 				heldVia     = via;
+				m_counters.m_commandsHeld++;
+				setHeld(heldCommand);
 				LogMessage("Remote command \"%s\"%s held until the channel is clear", heldCommand.c_str(), heldVia.c_str());
 				return "";
 			}
 
 			// Acted on now, so it replaces a held one
 			heldCommand.clear();
+			setHeld("");
 		}
 
 		return processCommand(command, via);
 	};
 
 	while (!m_killed) {
+		// At every connect to the broker, which may have restarted and forgotten it, the state again
+		if (m_mqtt != nullptr && m_mqtt->connects() != m_mqttConnects) {
+			m_mqttConnects = m_mqtt->connects();
+			writeStateInfo();
+			writeStateLink();
+		}
+
 		M17NET_STATUS netStatus = m_network->getStatus();
 
 		switch (m_status) {
@@ -714,13 +808,13 @@ int CM17Gateway::run()
 			case M17NET_STATUS::LINKED:
 				m_status = m_oldStatus = M17_STATUS::LINKED;
 				LogMessage("Linked to %s", m_reflector.c_str());
-				writeJSONLink("linking", "established");
+				writeJSONLink("linking", "established", "accepted");
 				startProbe();
 				break;
 			case M17NET_STATUS::REJECTED:
 				m_status = m_oldStatus = M17_STATUS::NOTLINKED;
 				LogMessage("Linking rejected by %s", m_reflector.c_str());
-				writeJSONLink("failed", "rejected");
+				writeJSONLink("failed", "rejected", "nack");
 				if (voice != nullptr) {
 					voice->unlinked();
 					voice->start();
@@ -728,7 +822,7 @@ int CM17Gateway::run()
 				break;
 			default:
 				LogMessage("Linking failed with %s, trying again", m_reflector.c_str());
-				writeJSONLink("failed", "timer");
+				writeJSONLink("failed", "timer", "timeout");
 				m_network->link(m_reflector, m_addr, m_addrLen, m_module);
 				break;
 			}
@@ -741,7 +835,7 @@ int CM17Gateway::run()
 				break;
 			case M17NET_STATUS::FAILED:
 				LogMessage("Relinking to reflector %s", m_reflector.c_str());
-				writeJSONLink("relinking", "");
+				writeJSONLink("relinking", "", "lost");
 				m_network->link(m_reflector, m_addr, m_addrLen, m_module);
 				m_status = M17_STATUS::LINKING;
 				break;
@@ -749,7 +843,7 @@ int CM17Gateway::run()
 				m_status = m_oldStatus = M17_STATUS::NOTLINKED;
 				LogMessage("Link failed with %s", m_reflector.c_str());
 				// Disconnected by the reflector, and not retrying
-				writeJSONLink("failed", "");
+				writeJSONLink("failed", "", "disc");
 				if (voice != nullptr) {
 					voice->unlinked();
 					voice->start();
@@ -789,8 +883,41 @@ int CM17Gateway::run()
 			bool ret = m_network->read(buffer);
 			if (ret) {
 				activity.start();
+
+				m_counters.m_netFrames++;
 				CM17LSF lsf;
 				lsf.setNetwork(buffer + 6U);
+
+				bool wasOpen = netStreamOpen;
+				uint16_t netFn = ((buffer[34U] << 8) + (buffer[35U] << 0)) & 0x7FFFU;
+				if (startsStream(buffer, netStreamId, netStreamOpen)) {
+					// The one before never sent its last frame
+					bool nowOpen = netStreamOpen;
+					if (wasOpen)
+						endNetStream(false);
+					netStreamOpen = nowOpen;
+
+					m_counters.m_netStreams++;
+					netSource   = trim(lsf.getSource());
+					netExpected = netFn;	// Joined part of the way through, nothing before it is missing
+					netWatch.start();
+				}
+
+				// Frames between the one expected and this one didn't come. One that is far behind is a
+				// repeat or a late one, and a last frame may have no number of its own: not a gap.
+				uint16_t gap = (netFn - netExpected) & 0x7FFFU;
+				if (gap < 0x4000U) {
+					netMissing                   += gap;
+					m_counters.m_netFramesMissing += gap;
+					netExpected                   = (netFn + 1U) & 0x7FFFU;
+				}
+
+				netFrames++;
+				netLastMS = netWatch.elapsed();
+				netStreamTimer.start();
+
+				if (!netStreamOpen)
+					endNetStream(true);
 
 				if (n > 40U) {
 					// Change the type to show that it's callsign data
@@ -870,6 +997,11 @@ int CM17Gateway::run()
 		bool ret = localNetwork->read(buffer);
 		if (ret) {
 			activity.start();
+
+			m_counters.m_rfFrames++;
+			if (startsStream(buffer, rfStreamId, rfStreamOpen))
+				m_counters.m_rfStreams++;
+
 			CM17LSF lsf;
 			lsf.setNetwork(buffer + 6U);
 
@@ -919,7 +1051,7 @@ int CM17Gateway::run()
 
 					m_status = m_oldStatus = M17_STATUS::UNLINKING;
 					m_network->unlink();
-					writeJSONLink("unlinked", "user");
+					writeJSONLink("unlinked", "user", "rf", trim(src));
 
 					if (voice != nullptr)
 						voice->unlinked();
@@ -968,7 +1100,7 @@ int CM17Gateway::run()
 
 						m_status = m_oldStatus = M17_STATUS::LINKING;
 						m_network->link(m_reflector, m_addr, m_addrLen, m_module);
-						writeJSONLink("linking", "user");
+						writeJSONLink("linking", "user", "rf", trim(src));
 
 						if (voice != nullptr)
 							voice->linkedTo(m_reflector);
@@ -977,7 +1109,7 @@ int CM17Gateway::run()
 					} else {
 						if (m_status == M17_STATUS::LINKED || m_status == M17_STATUS::LINKING) {
 							m_status = m_oldStatus = M17_STATUS::UNLINKING;
-							writeJSONLink("unlinked", "user");
+							writeJSONLink("unlinked", "user", "rf", trim(src));
 						}
 
 						if (voice != nullptr)
@@ -1004,6 +1136,7 @@ int CM17Gateway::run()
 		unsigned int packetLength = localNetwork->readPacket(packet);
 		if (packetLength > 0U) {
 			activity.start();
+			m_counters.m_rfPackets++;
 			CM17LSF lsf;
 			lsf.setNetwork(packet + 4U);
 
@@ -1043,6 +1176,7 @@ int CM17Gateway::run()
 			packetLength = m_network->readPacket(packet);
 			if (packetLength > 0U && !isProbeReply(packet, packetLength)) {
 				activity.start();
+				m_counters.m_netPackets++;
 				CM17LSF lsf;
 				lsf.setNetwork(packet + 4U);
 
@@ -1093,7 +1227,7 @@ int CM17Gateway::run()
 		if (remoteSocket != nullptr) {
 			sockaddr_storage addr;
 			unsigned int addrLen;
-			int res = remoteSocket->read(buffer, 99U, addr, addrLen);
+			int res = remoteSocket->read(buffer, REMOTE_COMMAND_MAX_LENGTH, addr, addrLen);
 			if (res > 0) {
 				std::string reply = remoteCommand(std::string((char*)buffer, res), "");
 				if (!reply.empty())
@@ -1101,9 +1235,29 @@ int CM17Gateway::run()
 			}
 		}
 
-		std::string command;
+		MQTTCommand command;
 		while (nextCommand(command)) {
-			std::string reply = remoteCommand(command, " over MQTT");
+			if (command.m_length > REMOTE_COMMAND_MAX_LENGTH) {
+				// Its length and not its text, which could be anything, of any size
+				LogWarning("Remote command over MQTT refused, it has %u bytes and the most is %u", command.m_length, REMOTE_COMMAND_MAX_LENGTH);
+				m_counters.m_commandsRefused++;
+				continue;
+			}
+
+			if (command.m_retained && !retainedCommands) {
+				// The broker hands a retained command over at every connect, so it would be acted on at every
+				// start of the gateway or the broker, over [Network] Startup
+				std::string text = command.m_text;
+				for (std::string::iterator it = text.begin(); it != text.end(); ++it) {
+					if (*it < ' ' || *it > '~')
+						*it = '.';
+				}
+				LogWarning("Remote command \"%s\" over MQTT ignored, it is a retained one ([MQTT] RetainedCommands)", text.c_str());
+				m_counters.m_commandsRefused++;
+				continue;
+			}
+
+			std::string reply = remoteCommand(command.m_text, " over MQTT");
 			if (!reply.empty() && m_mqtt != nullptr)
 				m_mqtt->publish("response", reply);
 		}
@@ -1113,6 +1267,7 @@ int CM17Gateway::run()
 			LogMessage("The channel is clear, acting on remote command \"%s\"%s", heldCommand.c_str(), heldVia.c_str());
 			std::string held = heldCommand;
 			heldCommand.clear();
+			setHeld("");
 			processCommand(held, heldVia);
 		}
 
@@ -1127,6 +1282,12 @@ int CM17Gateway::run()
 
 		reflectors.clock(ms);
 
+		telemetryTimer.clock(ms);
+		if (telemetryTimer.isRunning() && telemetryTimer.hasExpired()) {
+			writeTelemetry(reflectors.count(), reflectors.age());
+			telemetryTimer.start();
+		}
+
 		localNetwork->clock(ms);
 
 		m_network->clock(ms);
@@ -1134,6 +1295,10 @@ int CM17Gateway::run()
 		echo.clock(ms);
 
 		hangTimer.clock(ms);
+		netStreamTimer.clock(ms);
+		if (netStreamTimer.isRunning() && netStreamTimer.hasExpired())
+			endNetStream(false);
+
 		discTimer.clock(ms);
 		// While the echo is recording or playing back, the status it returns to isn't known yet: wait for it
 		if (discTimer.isRunning() && discTimer.hasExpired() && m_status != M17_STATUS::ECHO) {
@@ -1142,7 +1307,7 @@ int CM17Gateway::run()
 			// Not if the link was changed or dropped in the meantime
 			if (m_status == M17_STATUS::NOTLINKED && !m_reflector.empty() && m_reflector == discReflector) {
 				LogMessage("Linking again to %s, which disconnected the gateway", m_reflector.c_str());
-				writeJSONLink("relinking", "");
+				writeJSONLink("relinking", "", "relink_after_disc");
 				m_status = m_oldStatus = M17_STATUS::LINKING;
 				m_network->link(m_reflector, m_addr, m_addrLen, m_module);
 
@@ -1175,7 +1340,7 @@ int CM17Gateway::run()
 
 					m_status = m_oldStatus = M17_STATUS::LINKING;
 					m_network->link(m_reflector, m_addr, m_addrLen, m_module);
-					writeJSONLink("linking", "timer");
+					writeJSONLink("linking", "timer", "inactivity");
 
 					if (voice != nullptr) {
 						voice->linkedTo(startupReflector);
@@ -1188,7 +1353,7 @@ int CM17Gateway::run()
 
 					if (m_status == M17_STATUS::LINKED || m_status == M17_STATUS::LINKING) {
 						m_status = m_oldStatus = M17_STATUS::UNLINKING;
-						writeJSONLink("unlinked", "timer");
+						writeJSONLink("unlinked", "timer", "inactivity");
 					}
 
 					if (voice != nullptr) {
@@ -1205,7 +1370,7 @@ int CM17Gateway::run()
 
 				m_status = m_oldStatus = M17_STATUS::UNLINKING;
 				m_network->unlink();
-				writeJSONLink("unlinked", "timer");
+				writeJSONLink("unlinked", "timer", "inactivity");
 
 				if (voice != nullptr) {
 					voice->unlinked();
@@ -1239,10 +1404,11 @@ int CM17Gateway::run()
 	m_network->close();
 	delete m_network;
 
-	writeJSONLink("unlinked", "shutdown");
+	writeJSONLink("unlinked", "shutdown", "shutdown");
 	writeJSONStatus("M17Gateway is stopping");
 
 	if (m_mqtt != nullptr) {
+		m_mqtt->publishOffline();
 		// Give the MQTT thread time to deliver the last messages, the link message is retained
 		CThread::sleep(500U);
 		m_mqtt->close();
@@ -1318,8 +1484,27 @@ void CM17Gateway::writeJSONStatus(const std::string& message)
 // As G4KLX's gateway programs' link message, with protocol "m17" and the module in its own field.
 // A completed link is "linking" with the reason "established". Retained, so a dashboard that
 // starts later still sees the current link.
-void CM17Gateway::writeJSONLink(const std::string& action, const std::string& reason)
+// cause and by are for the link event, which says more than the reason G4KLX's message has room for:
+// what made the change, and for a command or a radio, which way it came or who sent it.
+void CM17Gateway::writeJSONLink(const std::string& action, const std::string& reason, const std::string& cause, const std::string& by)
 {
+	// Counted for the telemetry. An attempt is each time the reflector is asked for a link.
+	if ((action == "linking" && reason != "established") || action == "relinking" || cause == "timeout")
+		m_counters.m_linkAttempts++;
+
+	if (cause == "accepted") {
+		m_counters.m_linkAccepted++;
+		::time(&m_linkedTime);
+	} else if (cause == "nack") {
+		m_counters.m_linkRefused++;
+	} else if (cause == "timeout") {
+		m_counters.m_linkTimeouts++;
+	} else if (cause == "lost") {
+		m_counters.m_linkLost++;
+	} else if (cause == "disc") {
+		m_counters.m_linkDisconnects++;
+	}
+
 #if !defined(NO_MQTT)
 	nlohmann::json json;
 
@@ -1339,18 +1524,242 @@ void CM17Gateway::writeJSONLink(const std::string& action, const std::string& re
 
 	json["protocol"] = "m17";
 
+	// What the message leaves the link as. A failed attempt ("failed", "timer") is tried again.
+	std::string state;
+	if (action == "linking")
+		state = (reason == "established") ? "linked" : "linking";
+	else if (action == "relinking")
+		state = "linking";
+	else if (action == "unlinked")
+		state = "unlinked";
+	else if (reason == "rejected")
+		state = "refused";
+	else if (reason == "timer")
+		state = "linking";
+	else
+		state = "failed";
+
+	if (state != m_linkState) {
+		m_linkState = state;
+		m_linkSince = json["timestamp"].get<std::string>();
+	}
+
+	m_linkMessage = json.dump();
+
 	WriteJSON("link", json, true);
+
+	writeStateLink();
+
+	// <Name>/event/link, not retained: each change as it happens, with what caused it
+	nlohmann::json event;
+
+	event["timestamp"] = json["timestamp"];
+	event["state"]     = state;
+	event["cause"]     = cause;
+
+	if (!by.empty())
+		event["by"] = by;
+
+	// The reflector it is about, also when that is the one just left
+	if (m_reflector.length() == M17_CALLSIGN_LENGTH) {
+		event["reflector"] = trim(m_reflector.substr(0U, M17_CALLSIGN_LENGTH - 1U));
+
+		char module = m_reflector.at(M17_CALLSIGN_LENGTH - 1U);
+		if (module >= 'A' && module <= 'Z')
+			event["module"] = std::string(1U, module);
+	}
+
+	publishObject(m_conf.getMQTTName(), "event/link", "link", event, false, MQTT_QOS::AT_LEAST_ONCE);
 #endif
 }
 
-// MQTT messages arrive on the MQTT thread, so commands are queued for the main loop
-void CM17Gateway::queueCommand(const std::string& command)
+// <Name>/state/link, retained: the last link message, with the state it amounts to (linked, linking,
+// unlinked, failed or refused), since when, and a remote command held for a clear channel. The whole
+// state each time, so one message is enough to know it, and a repeat does no harm. m17-gateway
+// publishes its link message on the same topic.
+void CM17Gateway::writeStateLink()
 {
-	std::lock_guard<std::mutex> lock(m_commandMutex);
-	m_commands.push_back(command);
+#if !defined(NO_MQTT)
+	if (m_mqtt == nullptr || m_linkMessage.empty())
+		return;
+
+	nlohmann::json json = nlohmann::json::parse(m_linkMessage);
+
+	json["state"] = m_linkState;
+	json["since"] = m_linkSince;
+
+	if (!m_held.empty())
+		json["held_command"] = m_held;
+
+	publishObject(m_conf.getMQTTName(), "state/link", "link", json, true, MQTT_QOS::AT_LEAST_ONCE);
+#endif
 }
 
-bool CM17Gateway::nextCommand(std::string& command)
+// <Name>/state/info, retained: what is running, and which of its optional parts are on
+void CM17Gateway::writeStateInfo()
+{
+#if !defined(NO_MQTT)
+	if (m_mqtt == nullptr)
+		return;
+
+	nlohmann::json json;
+
+	json["timestamp"] = CUtils::createTimestamp();
+	json["program"]   = "M17Gateway";
+	json["version"]   = VERSION;
+	json["commit"]    = std::string(gitversion).substr(0U, 7U);
+	json["built"]     = std::string(__DATE__) + " " + __TIME__;
+	json["started"]   = m_started;
+	json["callsign"]  = m_conf.getCallsign();
+	json["suffix"]    = m_conf.getSuffix();
+
+	nlohmann::json options;
+#if defined(USE_GPSD)
+	options["gpsd"] = true;
+#else
+	options["gpsd"] = false;
+#endif
+	json["options"] = options;
+
+	nlohmann::json features;
+	features["startup"]           = m_conf.getNetworkStartup();
+	features["revert"]            = m_conf.getNetworkRevert();
+	features["hang_time"]         = m_conf.getNetworkHangTime();
+	features["relink_after_disc"] = m_conf.getNetworkRelinkAfterDisc();
+	features["remote_commands"]   = m_conf.getRemoteCommandsEnabled();
+	features["wait_for_clear"]    = m_conf.getRemoteCommandsWaitForClear();
+	features["retained_commands"] = m_conf.getMQTTRetainedCommands();
+	features["prefixed_commands"] = m_conf.getPrefixedCommands();
+	features["info_text"]         = m_conf.getInfoText();
+	features["voice"]             = m_conf.getVoiceEnabled();
+	features["aprs"]              = m_conf.getAPRSEnabled();
+	features["gpsd"]              = m_conf.getGPSDEnabled();
+	features["telemetry"]         = m_conf.getMQTTTelemetry();
+	features["stream_events"]     = m_conf.getMQTTStreamEvents();
+	features["tls"]               = m_conf.getMQTTTLSEnabled();
+	json["features"] = features;
+
+	publishObject(m_conf.getMQTTName(), "state/info", "info", json, true, MQTT_QOS::AT_LEAST_ONCE);
+#endif
+}
+
+// <Name>/telemetry, not retained, at the least quality of service: one that is lost is followed by
+// the next. Numbers only, counters from the start of the program and a few gauges, so it goes
+// straight into a time series database. No callsigns.
+void CM17Gateway::writeTelemetry(unsigned int hosts, unsigned int hostsAge)
+{
+#if !defined(NO_MQTT)
+	if (m_mqtt == nullptr)
+		return;
+
+	time_t now;
+	::time(&now);
+
+	bool linked = (m_status == M17_STATUS::LINKED) || (m_status == M17_STATUS::ECHO && m_oldStatus == M17_STATUS::LINKED);
+
+	nlohmann::json json;
+
+	json["timestamp"]         = CUtils::createTimestamp();
+	json["uptime"]            = (now > m_startTime) ? (unsigned long long)(now - m_startTime) : 0ULL;
+	json["linked"]            = linked ? 1 : 0;
+	json["link_uptime"]       = (linked && now > m_linkedTime) ? (unsigned long long)(now - m_linkedTime) : 0ULL;
+	json["link_attempts"]     = m_counters.m_linkAttempts;
+	json["link_accepted"]     = m_counters.m_linkAccepted;
+	json["link_refused"]      = m_counters.m_linkRefused;
+	json["link_timeouts"]     = m_counters.m_linkTimeouts;
+	json["link_lost"]         = m_counters.m_linkLost;
+	json["link_disconnects"]  = m_counters.m_linkDisconnects;
+	json["rf_frames"]         = m_counters.m_rfFrames;
+	json["rf_streams"]        = m_counters.m_rfStreams;
+	json["rf_packets"]        = m_counters.m_rfPackets;
+	json["net_frames"]        = m_counters.m_netFrames;
+	json["net_streams"]       = m_counters.m_netStreams;
+	json["net_packets"]       = m_counters.m_netPackets;
+	json["net_frames_missing"] = m_counters.m_netFramesMissing;
+	json["commands_accepted"] = m_counters.m_commandsAccepted;
+	json["commands_held"]     = m_counters.m_commandsHeld;
+	json["commands_refused"]  = m_counters.m_commandsRefused;
+	json["hosts"]             = hosts;
+	json["hosts_age"]         = hostsAge;
+	json["mqtt_connects"]     = m_mqtt->connects();
+
+	publishObject(m_conf.getMQTTName(), "telemetry", "telemetry", json, false, MQTT_QOS::AT_MODE_ONCE);
+#endif
+}
+
+// <Name>/event/stream, not retained, with [MQTT] StreamEvents: one message for each stream from the
+// reflector when it ends. Off unless asked for, because it is the one message whose number grows
+// with the traffic. The totals are in the telemetry either way.
+void CM17Gateway::writeStreamEvent(const std::string& src, unsigned int ms, unsigned int frames, unsigned int missing, bool complete)
+{
+#if !defined(NO_MQTT)
+	if (m_mqtt == nullptr)
+		return;
+
+	nlohmann::json json;
+
+	json["timestamp"]      = CUtils::createTimestamp();
+	json["source"]         = "network";
+	json["src_callsign"]   = src;
+	json["duration"]       = double(ms / 100U) / 10.0;
+	json["frames"]         = frames;
+	json["frames_missing"] = missing;
+	json["complete"]       = complete;
+
+	if (m_reflector.length() == M17_CALLSIGN_LENGTH) {
+		json["reflector"] = trim(m_reflector.substr(0U, M17_CALLSIGN_LENGTH - 1U));
+
+		char module = m_reflector.at(M17_CALLSIGN_LENGTH - 1U);
+		if (module >= 'A' && module <= 'Z')
+			json["module"] = std::string(1U, module);
+	}
+
+	publishObject(m_conf.getMQTTName(), "event/stream", "stream", json, false, MQTT_QOS::AT_MODE_ONCE);
+#endif
+}
+
+bool CM17Gateway::startsStream(const unsigned char* frame, uint16_t& id, bool& open)
+{
+	assert(frame != nullptr);
+
+	uint16_t frameId = (frame[4U] << 8) + (frame[5U] << 0);
+	uint16_t fn      = (frame[34U] << 8) + (frame[35U] << 0);
+
+	// A new id, or the same one after a last frame. A stream whose last frame was lost ends at the next one.
+	bool starts = !open || frameId != id;
+
+	id   = frameId;
+	open = (fn & 0x8000U) == 0U;
+
+	return starts;
+}
+
+// A Reflector command held until the channel is clear, or none: it shows in the link state
+void CM17Gateway::setHeld(const std::string& command)
+{
+	if (command == m_held)
+		return;
+
+	m_held = command;
+
+	writeStateLink();
+}
+
+// MQTT messages arrive on the MQTT thread, so commands are queued for the main loop
+void CM17Gateway::queueCommand(const unsigned char* command, unsigned int length, bool retained)
+{
+	MQTTCommand entry;
+	entry.m_length   = length;
+	entry.m_retained = retained;
+	// One that is too long is refused by the main loop, which has no use for its text
+	if (length <= REMOTE_COMMAND_MAX_LENGTH)
+		entry.m_text.assign((const char*)command, length);
+
+	std::lock_guard<std::mutex> lock(m_commandMutex);
+	m_commands.push_back(entry);
+}
+
+bool CM17Gateway::nextCommand(MQTTCommand& command)
 {
 	std::lock_guard<std::mutex> lock(m_commandMutex);
 	if (m_commands.empty())
@@ -1361,10 +1770,9 @@ bool CM17Gateway::nextCommand(std::string& command)
 	return true;
 }
 
-void CM17Gateway::onCommand(const unsigned char* command, unsigned int length)
+void CM17Gateway::onCommand(const unsigned char* command, unsigned int length, bool retained)
 {
-	assert(command != nullptr);
-
-	if (m_gateway != nullptr)
-		m_gateway->queueCommand(std::string((const char*)command, length));
+	// An empty message has no payload at all
+	if (m_gateway != nullptr && (command != nullptr || length == 0U))
+		m_gateway->queueCommand(command, length, retained);
 }

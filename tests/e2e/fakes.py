@@ -139,17 +139,31 @@ def packet_text(data):
 
 def free_ports(n):
     """n different free UDP ports. The sockets stay open until all are chosen, so the system
-    can't hand out the same port twice."""
+    can't hand out the same port twice. Free on every address, not only 127.0.0.1: the gateway
+    binds some of them on every interface, and that fails if the port is taken on any one."""
     socks = []
     try:
         for _ in range(n):
             s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            s.bind(("127.0.0.1", 0))
+            s.bind(("0.0.0.0", 0))
             socks.append(s)
         return [s.getsockname()[1] for s in socks]
     finally:
         for s in socks:
             s.close()
+
+
+def free_tcp_ports(n):
+    """n TCP ports on 127.0.0.1 that nothing listens on."""
+    sockets = []
+    for _ in range(n):
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.bind(("127.0.0.1", 0))
+        sockets.append(s)
+    ports = [s.getsockname()[1] for s in sockets]
+    for s in sockets:
+        s.close()
+    return ports
 
 
 class Endpoint:
@@ -245,21 +259,43 @@ def find_broker():
     return shutil.which("mosquitto") or shutil.which("mosquitto", path="/usr/sbin:/usr/local/sbin")
 
 
-class Broker:
-    """A real mosquitto broker on a free 127.0.0.1 port, taking anonymous clients."""
+def make_certificates(directory):
+    """A certificate authority, a server certificate from it for 127.0.0.1, and a second authority that
+    issued nothing, made with the openssl command. The paths of the CA, the certificate, its key and
+    the other CA."""
+    def openssl(*args):
+        subprocess.run(["openssl", *args], cwd=directory, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    for name in ("ca", "other"):
+        openssl("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", f"{name}.key", "-out", f"{name}.crt",
+                "-subj", f"/CN=m17gw-e2e {name}", "-days", "2")
+    with open(os.path.join(directory, "san.ext"), "w") as f:
+        f.write("subjectAltName=IP:127.0.0.1\n")
+    openssl("req", "-newkey", "rsa:2048", "-nodes", "-keyout", "server.key", "-out", "server.csr", "-subj", "/CN=127.0.0.1")
+    openssl("x509", "-req", "-in", "server.csr", "-CA", "ca.crt", "-CAkey", "ca.key", "-CAcreateserial",
+            "-out", "server.crt", "-days", "2", "-extfile", "san.ext")
+    return tuple(os.path.join(directory, name) for name in ("ca.crt", "server.crt", "server.key", "other.crt"))
 
-    def __init__(self):
+
+class Broker:
+    """A real mosquitto broker on a free 127.0.0.1 port, taking anonymous clients. With tls it has a
+    second port that takes TLS, with a certificate for 127.0.0.1 from the authority in self.ca."""
+
+    def __init__(self, tls=False):
         self.dir = tempfile.mkdtemp(prefix="m17gw-mqtt-")
-        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        s.bind(("127.0.0.1", 0))
-        self.port = s.getsockname()[1]
-        s.close()
+        self.port, self.tls_port = free_tcp_ports(2)
         conf = os.path.join(self.dir, "mosquitto.conf")
         with open(conf, "w") as f:
             # Started as root (in CI's container) it would change to a mosquitto user otherwise
             f.write(f"listener {self.port} 127.0.0.1\nallow_anonymous true\npersistence false\nuser root\n")
+            if tls:
+                self.ca, certificate, key, self.other_ca = make_certificates(self.dir)
+                f.write(f"listener {self.tls_port} 127.0.0.1\ncertfile {certificate}\nkeyfile {key}\n")
+        self.conf = conf
         self.log = open(os.path.join(self.dir, "broker.log"), "w")
-        self.proc = subprocess.Popen([find_broker(), "-c", conf], stdout=self.log, stderr=subprocess.STDOUT)
+        self.start()
+
+    def start(self):
+        self.proc = subprocess.Popen([find_broker(), "-c", self.conf], stdout=self.log, stderr=subprocess.STDOUT)
         deadline = time.monotonic() + 5.0
         while True:
             try:
@@ -271,7 +307,7 @@ class Broker:
                     raise RuntimeError("the mosquitto broker didn't start")
                 time.sleep(0.05)
 
-    def close(self):
+    def stop(self):
         if self.proc.poll() is None:
             self.proc.terminate()
             try:
@@ -279,6 +315,14 @@ class Broker:
             except subprocess.TimeoutExpired:
                 self.proc.kill()
                 self.proc.wait()
+
+    def restart(self):
+        """Stopped and started again on the same port. Nothing is kept: retained messages are gone."""
+        self.stop()
+        self.start()
+
+    def close(self):
+        self.stop()
         if not self.log.closed:
             self.log.close()
 
@@ -291,7 +335,8 @@ class MqttClient:
         self.sock = socket.create_connection(("127.0.0.1", port), timeout=2.0)
         self.buffer = b""
         self.messages = []
-        variable = self._string("MQTT") + bytes([4, 0x02]) + (60).to_bytes(2, "big") + self._string(client_id)
+        # No keepalive: the client sends nothing while it waits, and a test may wait more than a minute
+        variable = self._string("MQTT") + bytes([4, 0x02]) + (0).to_bytes(2, "big") + self._string(client_id)
         self._send(0x10, variable)
         kind, body = self._read_packet(2.0)
         if kind != 0x20 or body[1] != 0:
@@ -416,10 +461,25 @@ class MqttClient:
 class Gateway:
     """The real binary with a generated configuration. Use as a context manager."""
 
-    def __init__(self, binary, hosts, startup="", remote=True, voice=False, audio_dir="", extra=None,
-                 hosts2=None, revert=False, hang_time=240, mqtt_port=None):
+    # A port can be taken between choosing it and the gateway binding it. Then it is started again
+    # with other ports, this many times in all.
+    ATTEMPTS = 3
+
+    def __init__(self, binary, hosts, **settings):
         self.binary = binary
         self.dir = tempfile.mkdtemp(prefix="m17gw-e2e-")
+        self.hosts = hosts
+        self.settings = settings
+        self.mmdvm = None
+        self.proc = None
+        self.configure(**settings)
+
+    def configure(self, startup="", remote=True, voice=False, audio_dir="", extra=None,
+                  hosts2=None, revert=False, hang_time=240, mqtt_port=None):
+        """Chooses the ports and writes the configuration for them."""
+        hosts = self.hosts
+        if self.mmdvm is not None:
+            self.mmdvm.close()
         self.gateway_port, self.rpt_port, self.network_port, self.remote_port = free_ports(4)
         self.log_path = os.path.join(self.dir, "stdout.log")
         # Without a broker of the test's own the configuration has no [MQTT] section, like one
@@ -464,14 +524,23 @@ class Gateway:
                 f.write("\n")
 
         self.mmdvm = FakeMMDVM(self.gateway_port, self.rpt_port)
-        self.proc = None
 
     def __enter__(self):
-        self.log = open(self.log_path, "w")
         # E2E_EXEC runs the binary through another command, such as qemu-arm for a cross-compiled build
         wrapper = os.environ.get("E2E_EXEC", "").split()
-        self.proc = subprocess.Popen(wrapper + [self.binary, self.ini], stdout=self.log, stderr=subprocess.STDOUT)
-        time.sleep(0.3)
+        for attempt in range(self.ATTEMPTS):
+            self.log = open(self.log_path, "w")
+            self.proc = subprocess.Popen(wrapper + [self.binary, self.ini], stdout=self.log, stderr=subprocess.STDOUT)
+            time.sleep(0.3)
+            if self.proc.poll() is None or attempt == self.ATTEMPTS - 1:
+                break
+            self.log.flush()
+            with open(self.log_path) as f:
+                if "Cannot bind the UDP address, err: 98" not in f.read():
+                    break
+            # Stopped because a port was in use: again, with other ports
+            self.log.close()
+            self.configure(**self.settings)
         return self
 
     def __exit__(self, *exc):

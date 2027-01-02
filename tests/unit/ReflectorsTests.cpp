@@ -50,6 +50,19 @@ TEST(reflectors_load_and_find)
 }
 
 // find() compares the first seven characters, so a name with its module finds the reflector
+// For the telemetry: how many were read, and how long ago
+TEST(reflectors_count_and_age)
+{
+	CTempFile hosts("M17-M17 127.0.0.1 17000\nM17-TWO 127.0.0.1 17001\n");
+	CTempFile none("");
+	CReflectors reflectors(hosts.path(), none.path(), 0U);
+	CHECK_EQ(reflectors.count(), 0U);
+	CHECK_EQ(reflectors.age(), 0U);
+	CHECK(reflectors.load());
+	CHECK_EQ(reflectors.count(), 2U);
+	CHECK(reflectors.age() < 5U);
+}
+
 TEST(reflectors_find_ignores_the_module)
 {
 	CTempFile hosts("M17-M17 127.0.0.1 17000\n");

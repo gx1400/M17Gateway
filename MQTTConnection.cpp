@@ -17,6 +17,7 @@
  */
 
 #include "MQTTConnection.h"
+#include "Thread.h"
 
 // Built with make MQTT=0 there is no MQTT, and no need for libmosquitto
 #if !defined(NO_MQTT)
@@ -31,7 +32,7 @@
 #include <unistd.h>
 #endif
 
-CMQTTConnection::CMQTTConnection(const std::string& host, unsigned short port, const std::string& name, const bool authEnabled, const std::string& username, const std::string& password, const std::vector<std::pair<std::string, void (*)(const unsigned char*, unsigned int)>>& subs, unsigned int keepalive, MQTT_QOS qos) :
+CMQTTConnection::CMQTTConnection(const std::string& host, unsigned short port, const std::string& name, const bool authEnabled, const std::string& username, const std::string& password, const std::vector<std::pair<std::string, MQTT_CALLBACK>>& subs, unsigned int keepalive, MQTT_QOS qos) :
 m_host(host),
 m_port(port),
 m_name(name),
@@ -42,7 +43,16 @@ m_subs(subs),
 m_keepalive(keepalive),
 m_qos(qos),
 m_mosq(nullptr),
-m_connected(false)
+m_connected(false),
+m_availTopic(),
+m_online(),
+m_offline(),
+m_saidOffline(false),
+m_connects(0U),
+m_tls(false),
+m_caFile(),
+m_lastError(),
+m_lastErrorTime(0)
 {
 	assert(!host.empty());
 	assert(port > 0U);
@@ -76,6 +86,46 @@ bool CMQTTConnection::open()
 
 	if (m_authEnabled)
 		::mosquitto_username_pw_set(m_mosq, m_username.c_str(), m_password.c_str());
+
+	if (m_tls) {
+		int rc;
+		if (!m_caFile.empty()) {
+			// The library only says its arguments are wrong
+			FILE* fp = ::fopen(m_caFile.c_str(), "rb");
+			if (fp == nullptr) {
+				::fprintf(stderr, "MQTT Error setting up TLS: the CA file %s can't be read\n", m_caFile.c_str());
+				::mosquitto_destroy(m_mosq);
+				m_mosq = nullptr;
+				return false;
+			}
+			::fclose(fp);
+
+			rc = ::mosquitto_tls_set(m_mosq, m_caFile.c_str(), nullptr, nullptr, nullptr, nullptr);
+		} else {
+#if LIBMOSQUITTO_VERSION_NUMBER >= 2000000
+			rc = ::mosquitto_int_option(m_mosq, MOSQ_OPT_TLS_USE_OS_CERTS, 1);
+#else
+			rc = ::mosquitto_tls_set(m_mosq, nullptr, "/etc/ssl/certs", nullptr, nullptr, nullptr);
+#endif
+		}
+
+		// Not without TLS instead, that isn't what was asked for
+		if (rc != MOSQ_ERR_SUCCESS) {
+			::fprintf(stderr, "MQTT Error setting up TLS%s%s: %s\n", m_caFile.empty() ? "" : " with CA file ", m_caFile.c_str(), ::mosquitto_strerror(rc));
+			::mosquitto_destroy(m_mosq);
+			m_mosq = nullptr;
+			return false;
+		}
+
+		// Why a connection with TLS fails, a certificate that doesn't check for one, is only in the library's log
+		::mosquitto_log_callback_set(m_mosq, onLog);
+	}
+
+	if (!m_availTopic.empty()) {
+		int rc = ::mosquitto_will_set(m_mosq, m_availTopic.c_str(), (int)m_offline.size(), m_offline.c_str(), static_cast<int>(MQTT_QOS::AT_LEAST_ONCE), true);
+		if (rc != MOSQ_ERR_SUCCESS)
+			::fprintf(stderr, "MQTT Error setting the last will: %s\n", ::mosquitto_strerror(rc));
+	}
 
 	::mosquitto_connect_callback_set(m_mosq, onConnect);
 	::mosquitto_subscribe_callback_set(m_mosq, onSubscribe);
@@ -118,6 +168,18 @@ bool CMQTTConnection::publish(const char* topic, const std::string& text, bool r
 
 bool CMQTTConnection::publish(const char* topic, const unsigned char* data, unsigned int len, bool retain)
 {
+	return publish(topic, data, len, retain, m_qos);
+}
+
+bool CMQTTConnection::publish(const char* topic, const std::string& text, bool retain, MQTT_QOS qos)
+{
+	assert(topic != nullptr);
+
+	return publish(topic, (unsigned char*)text.c_str(), (unsigned int)text.size(), retain, qos);
+}
+
+bool CMQTTConnection::publish(const char* topic, const unsigned char* data, unsigned int len, bool retain, MQTT_QOS qos)
+{
 	assert(topic != nullptr);
 	assert(data != nullptr);
 
@@ -128,13 +190,13 @@ bool CMQTTConnection::publish(const char* topic, const unsigned char* data, unsi
 		char topicEx[100U];
 		::sprintf(topicEx, "%s/%s", m_name.c_str(), topic);
 
-		int rc = ::mosquitto_publish(m_mosq, nullptr, topicEx, len, data, static_cast<int>(m_qos), retain);
+		int rc = ::mosquitto_publish(m_mosq, nullptr, topicEx, len, data, static_cast<int>(qos), retain);
 		if (rc != MOSQ_ERR_SUCCESS) {
 			::fprintf(stderr, "MQTT Error publishing: %s\n", ::mosquitto_strerror(rc));
 			return false;
 		}
 	} else {
-		int rc = ::mosquitto_publish(m_mosq, nullptr, topic, len, data, static_cast<int>(m_qos), retain);
+		int rc = ::mosquitto_publish(m_mosq, nullptr, topic, len, data, static_cast<int>(qos), retain);
 		if (rc != MOSQ_ERR_SUCCESS) {
 			::fprintf(stderr, "MQTT Error publishing: %s\n", ::mosquitto_strerror(rc));
 			return false;
@@ -144,9 +206,45 @@ bool CMQTTConnection::publish(const char* topic, const unsigned char* data, unsi
 	return true;
 }
 
+void CMQTTConnection::setAvailability(const std::string& topic, const std::string& online, const std::string& offline)
+{
+	assert(!topic.empty());
+
+	// As publish(): a topic without a / goes under the name
+	m_availTopic = (topic.find_first_of('/') == std::string::npos) ? m_name + "/" + topic : topic;
+	m_online     = online;
+	m_offline    = offline;
+}
+
+bool CMQTTConnection::publishOffline()
+{
+	if (m_availTopic.empty() || !m_connected)
+		return false;
+
+	m_saidOffline = true;
+
+	return publish(m_availTopic.c_str(), m_offline, true, MQTT_QOS::AT_LEAST_ONCE);
+}
+
+void CMQTTConnection::setTLS(const std::string& caFile)
+{
+	m_tls    = true;
+	m_caFile = caFile;
+}
+
+unsigned int CMQTTConnection::connects() const
+{
+	return m_connects;
+}
+
 void CMQTTConnection::close()
 {
 	if (m_mosq != nullptr) {
+		// A disconnect in good order doesn't make the broker publish the last will, so say offline here
+		// if the caller hasn't, and give the MQTT thread a moment to send it
+		if (!m_saidOffline && publishOffline())
+			CThread::sleep(250U);
+
 		::mosquitto_disconnect(m_mosq);
 		::mosquitto_loop_stop(m_mosq, true);
 		::mosquitto_destroy(m_mosq);
@@ -168,7 +266,14 @@ void CMQTTConnection::onConnect(mosquitto* mosq, void* obj, int rc)
 	CMQTTConnection* p = static_cast<CMQTTConnection*>(obj);
 	p->m_connected = true;
 
-	for (std::vector<std::pair<std::string, void (*)(const unsigned char*, unsigned int)>>::const_iterator it = p->m_subs.cbegin(); it != p->m_subs.cend(); ++it) {
+	if (!p->m_availTopic.empty()) {
+		p->m_saidOffline = false;
+		p->publish(p->m_availTopic.c_str(), p->m_online, true, MQTT_QOS::AT_LEAST_ONCE);
+	}
+
+	p->m_connects++;
+
+	for (std::vector<std::pair<std::string, MQTT_CALLBACK>>::const_iterator it = p->m_subs.cbegin(); it != p->m_subs.cend(); ++it) {
 		std::string topic = (*it).first;
 
 		if (topic.find_first_of('/') == std::string::npos) {
@@ -208,17 +313,40 @@ void CMQTTConnection::onMessage(mosquitto* mosq, void* obj, const mosquitto_mess
 
 	CMQTTConnection* p = static_cast<CMQTTConnection*>(obj);
 
-	for (std::vector<std::pair<std::string, void (*)(const unsigned char*, unsigned int)>>::const_iterator it = p->m_subs.cbegin(); it != p->m_subs.cend(); ++it) {
+	for (std::vector<std::pair<std::string, MQTT_CALLBACK>>::const_iterator it = p->m_subs.cbegin(); it != p->m_subs.cend(); ++it) {
 		std::string topic = (*it).first;
 
 		char topicEx[100U];
 		::sprintf(topicEx, "%s/%s", p->m_name.c_str(), topic.c_str());
 
 		if (::strcmp(topicEx, message->topic) == 0) {
-			(*it).second((unsigned char*)message->payload, message->payloadlen);
+			(*it).second((unsigned char*)message->payload, message->payloadlen, message->retain);
 			break;
 		}
 	}
+}
+
+// The library's errors, each once, and again after a minute if it goes on: the connection is tried
+// again every second or so
+void CMQTTConnection::onLog(mosquitto* mosq, void* obj, int level, const char* text)
+{
+	assert(obj != nullptr);
+
+	if (text == nullptr || (level & (MOSQ_LOG_ERR | MOSQ_LOG_WARNING)) == 0)
+		return;
+
+	CMQTTConnection* p = static_cast<CMQTTConnection*>(obj);
+
+	time_t now;
+	::time(&now);
+
+	if (p->m_lastError == text && (now - p->m_lastErrorTime) < 60)
+		return;
+
+	p->m_lastError     = text;
+	p->m_lastErrorTime = now;
+
+	::fprintf(stderr, "MQTT: %s\n", text);
 }
 
 void CMQTTConnection::onDisconnect(mosquitto* mosq, void* obj, int rc)
