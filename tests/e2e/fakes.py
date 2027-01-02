@@ -108,8 +108,10 @@ def frame_fields(frame):
 PACKET_TYPE = bytes([0x00, 0x02])  # packet, data
 
 
-def packet(src, dst, text):
-    lsf = bytearray(encode_callsign(dst) + encode_callsign(src) + PACKET_TYPE + bytes(14))
+def packet(src, dst, text, can=0):
+    # The channel access number is bits 7 to 10 of TYPE
+    kind = (int.from_bytes(PACKET_TYPE, "big") | (can << 7)).to_bytes(2, "big")
+    lsf = bytearray(encode_callsign(dst) + encode_callsign(src) + kind + bytes(14))
     lsf += crc16(lsf).to_bytes(2, "big")
     data = bytearray(b"\x05" + text.encode() + b"\x00")  # SMS
     data += crc16(data).to_bytes(2, "big")
@@ -117,13 +119,15 @@ def packet(src, dst, text):
 
 
 def packet_text(data):
-    """The sender, destination and SMS text of an M17P packet, with whether both CRCs are right."""
+    """The sender, destination, channel access number and SMS text of an M17P packet, with whether
+    both CRCs are right."""
     lsf = data[4:34]
     payload = data[34:]
     body, crc = payload[:-2], payload[-2:]
     ok = crc16(lsf[:28]) == int.from_bytes(lsf[28:30], "big") and crc16(body) == int.from_bytes(crc, "big")
     text = body[1:].split(b"\x00")[0].decode("ascii", "replace") if body[:1] == b"\x05" else None
-    return {"dst": decode_callsign(lsf[0:6]), "src": decode_callsign(lsf[6:12]), "text": text, "crc_ok": ok}
+    can = (int.from_bytes(lsf[12:14], "big") >> 7) & 0x0F
+    return {"dst": decode_callsign(lsf[0:6]), "src": decode_callsign(lsf[6:12]), "text": text, "crc_ok": ok, "can": can}
 
 
 def free_ports(n):

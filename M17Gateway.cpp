@@ -306,7 +306,7 @@ std::string CM17Gateway::infoText() const
 	return gateway + " is not linked to a reflector";
 }
 
-unsigned int CM17Gateway::createTextPacket(const std::string& dst, const std::string& text, unsigned char* packet) const
+unsigned int CM17Gateway::createTextPacket(const std::string& dst, const std::string& text, unsigned char can, unsigned char* packet) const
 {
 	assert(packet != nullptr);
 
@@ -314,10 +314,17 @@ unsigned int CM17Gateway::createTextPacket(const std::string& dst, const std::st
 	::memcpy(p, "M17P", 4U);
 	p += 4U;
 
-	// TYPE is all zeros for packet mode, and META is unused
+	// TYPE is all zeros for packet mode apart from the channel access number, and META is unused
 	::memset(p, 0x00U, M17_LSF_LENGTH_BYTES);
 	CM17Utils::encodeCallsign(dst, p + 0U);
 	CM17Utils::encodeCallsign(linkCallsign(), p + 6U);
+
+	// A radio may ignore what isn't on its channel access number, so answer on the one it used
+	CM17LSF lsf;
+	lsf.setNetwork(p);
+	lsf.setCAN(can);
+	lsf.getNetwork(p);
+
 	CM17Utils::addCRC16(p, M17_LSF_LENGTH_BYTES - M17_CRC_LENGTH_BYTES);
 	p += M17_LSF_LENGTH_BYTES;
 
@@ -861,7 +868,7 @@ int CM17Gateway::run()
 				// Answered with the link state in a text message, after the same short delay as the echo
 				std::string text = this->infoText();
 				LogMessage("Packet from %s to INFO, answering \"%s\"", src.c_str(), text.c_str());
-				echoPacketLength = createTextPacket(src, text, echoPacket);
+				echoPacketLength = createTextPacket(src, text, lsf.getCAN(), echoPacket);
 				echoPacketTimer.start();
 				hangTimer.start();
 			} else if (m_status == M17_STATUS::LINKED && isLegacyReflector()) {
