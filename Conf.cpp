@@ -52,6 +52,7 @@ m_myAddress(),
 m_debug(false),
 m_daemon(false),
 m_rfDrop(),
+m_prefixedCommands(false),
 m_rxFrequency(0U),
 m_txFrequency(0U),
 m_power(0U),
@@ -183,6 +184,8 @@ bool CConf::read()
 				m_debug = ::atoi(value) == 1;
 			else if (::strcmp(key, "Daemon") == 0)
 				m_daemon = ::atoi(value) == 1;
+			else if (::strcmp(key, "PrefixedCommands") == 0)
+				m_prefixedCommands = ::atoi(value) == 1;
 			else if (::strcmp(key, "RFDrop") == 0) {
 				// Destinations heard on RF that are not sent to the
 				// reflector, comma separated.
@@ -332,6 +335,11 @@ bool CConf::getDaemon() const
 std::vector<std::string> CConf::getRFDrop() const
 {
 	return m_rfDrop;
+}
+
+bool CConf::getPrefixedCommands() const
+{
+	return m_prefixedCommands;
 }
 
 unsigned int CConf::getRxFrequency() const

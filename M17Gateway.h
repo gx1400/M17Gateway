@@ -86,6 +86,8 @@ private:
 	std::string linkCallsign() const;
 	static std::string trim(const std::string& callsign);
 	static bool isBroadcast(const std::string& dst);
+	// With prefixed set, /ECHO, #ECHO, /INFO and #INFO are read as ECHO and INFO
+	static std::string radioCommand(const std::string& dst, bool prefixed);
 	void writeStream(unsigned char* buffer, const std::string& src, const std::string& dst);
 };
 

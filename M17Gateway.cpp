@@ -268,6 +268,21 @@ std::string CM17Gateway::trim(const std::string& callsign)
 	return callsign.substr(0U, callsign.find_last_not_of(' ') + 1U);
 }
 
+std::string CM17Gateway::radioCommand(const std::string& dst, bool prefixed)
+{
+	if (!prefixed)
+		return dst;
+
+	std::string trimmed = trim(dst);
+	if (trimmed.size() == 5U && (trimmed.at(0U) == '/' || trimmed.at(0U) == '#')) {
+		std::string command = trimmed.substr(1U);
+		if (command == "ECHO" || command == "INFO")
+			return command;
+	}
+
+	return dst;
+}
+
 bool CM17Gateway::isBroadcast(const std::string& dst)
 {
 	std::string trimmed = trim(dst);
@@ -434,6 +449,7 @@ int CM17Gateway::run()
 	LogMessage("Built %s %s (GitID #%.7s)", __TIME__, __DATE__, gitversion);
 
 	std::vector<std::string> rfDrop = m_conf.getRFDrop();
+	bool prefixedCommands = m_conf.getPrefixedCommands();
 
 	std::string startupReflector = m_conf.getNetworkStartup();
 	bool revert = m_conf.getNetworkRevert();
@@ -646,7 +662,7 @@ int CM17Gateway::run()
 			if (std::find(rfDrop.cbegin(), rfDrop.cend(), dest) != rfDrop.cend()) {
 				// Listed in [General] RFDrop: for this station only,
 				// never sent to the reflector.
-			} else if (dst == "ECHO") {
+			} else if (radioCommand(dst, prefixedCommands) == "ECHO") {
 				if (m_status != M17_STATUS::ECHO) {
 					m_oldStatus = m_status;
 					echo.clear();
@@ -659,7 +675,7 @@ int CM17Gateway::run()
 				uint16_t fn = (buffer[34U] << 8) + (buffer[35U] << 0);
 				if ((fn & 0x8000U) == 0x8000U)
 					echo.end();
-			} else if (dst == "INFO") {
+			} else if (radioCommand(dst, prefixedCommands) == "INFO") {
 				// The prompt made when the link was asked for says "linked to" before the
 				// reflector has answered: say "linking" until it has, and "linked" after
 				if (voice != nullptr) {
@@ -761,7 +777,7 @@ int CM17Gateway::run()
 			std::string src = trim(lsf.getSource());
 			std::string dst = trim(lsf.getDest());
 
-			if (dst == "ECHO") {
+			if (radioCommand(dst, prefixedCommands) == "ECHO") {
 				LogMessage("Packet from %s to ECHO, returning it", src.c_str());
 
 				::memcpy(echoPacket, packet, packetLength);
