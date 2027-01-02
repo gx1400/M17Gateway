@@ -1,0 +1,36 @@
+name: Test
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    # The same compiler as build.yml, WPSD and Pi-Star
+    runs-on: ubuntu-24.04
+    container: debian:bookworm
+    defaults:
+      run:
+        # The container's sh is dash, which has no pipefail
+        shell: bash
+    timeout-minutes: 15
+    steps:
+      - name: Install build dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends build-essential git ca-certificates python3
+
+      - uses: actions/checkout@v7
+
+      - name: Unit tests
+        run: make -C tests unit
+
+      - name: End-to-end tests
+        run: |
+          # The Makefile runs git for the version, and the container's user doesn't own the checkout
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          make -C tests e2e
