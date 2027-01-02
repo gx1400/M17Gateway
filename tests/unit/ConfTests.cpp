@@ -127,6 +127,23 @@ TEST(conf_listen_addresses)
 	CHECK_EQ(sample.getRemoteCommandsAddress(), std::string(""));
 }
 
+TEST(conf_prefixed_commands)
+{
+	CTempFile none("[General]\nCallsign=N1ADJ\n");
+	CConf confNone(none.path());
+	CHECK(confNone.read());
+	CHECK(!confNone.getPrefixedCommands());
+
+	CTempFile set("[General]\nPrefixedCommands=1\n");
+	CConf conf(set.path());
+	CHECK(conf.read());
+	CHECK(conf.getPrefixedCommands());
+
+	CConf sample(SOURCE_DIR "/M17Gateway.ini");
+	CHECK(sample.read());
+	CHECK(!sample.getPrefixedCommands());
+}
+
 TEST(conf_missing_file)
 {
 	CConf conf("/nonexistent/M17Gateway.ini");

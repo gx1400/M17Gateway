@@ -399,10 +399,35 @@ class EchoTest(GatewayTest):
         self.assertEqual(back, sent)
         self.assertEqual(self.refl.collect(0.2, is_user_packet), [])
 
-    # Only the bare forms are commands today (parity requirement 10 adds /ECHO and #ECHO)
+    # By default only the bare forms are commands; the prefixed ones go to the reflector
     def test_hash_echo_is_forwarded(self):
         gw = self.linked_gateway()
         gw.mmdvm.transmit("N1ADJ", "#ECHO", frames=2)
+        self.assertEqual(len(self.refl.collect(1.0, is_stream)), 2)
+
+
+    def test_prefixed_echo_when_enabled(self):
+        gw = self.linked_gateway(extra={"General": {"PrefixedCommands": 1}})
+        for dst in ("/ECHO", "#ECHO"):
+            gw.mmdvm.transmit("N1ADJ", dst, frames=3, stream_id=0x2000 + len(dst))
+            self.assertEqual(len(gw.mmdvm.collect(4.0, is_stream)), 3, f"{dst} not echoed")
+            self.assertEqual(self.refl.collect(0.2, is_stream), [], f"{dst} reached the reflector")
+
+    def test_bare_echo_still_works_with_prefixes(self):
+        gw = self.gateway(extra={"General": {"PrefixedCommands": 1}})
+        gw.mmdvm.transmit("N1ADJ", "ECHO", frames=3)
+        self.assertEqual(len(gw.mmdvm.collect(4.0, is_stream)), 3)
+
+    def test_prefixed_echo_packet_when_enabled(self):
+        gw = self.linked_gateway(extra={"General": {"PrefixedCommands": 1}})
+        sent = packet("N1ADJ", "#ECHO", "hello")
+        gw.mmdvm.send_packet(sent)
+        self.assertEqual(gw.mmdvm.recv_until(is_packet, timeout=3.0), sent)
+        self.assertEqual(self.refl.collect(0.2, is_user_packet), [])
+
+    def test_other_hash_destinations_still_forwarded(self):
+        gw = self.linked_gateway(extra={"General": {"PrefixedCommands": 1}})
+        gw.mmdvm.transmit("N1ADJ", "#ECHOX", frames=2)
         self.assertEqual(len(self.refl.collect(1.0, is_stream)), 2)
 
 
@@ -450,6 +475,16 @@ class RFCommandTest(GatewayTest):
         gw.mmdvm.transmit("N1ADJ", "M17-M17 C", frames=2)
         self.assertEqual(len(self.refl.collect(1.0, is_stream)), 2)
         self.assertIsNone(self.refl.recv_until(lambda d: d[:4] in (b"CONN", b"DISC"), timeout=0.5))
+
+    def test_prefixed_info_when_enabled(self):
+        gw = self.linked_gateway(extra={"General": {"PrefixedCommands": 1}})
+        gw.mmdvm.transmit("N1ADJ", "/INFO", frames=2)
+        self.assertEqual(self.refl.collect(0.6, is_stream), [])
+
+    def test_prefixed_info_forwarded_by_default(self):
+        gw = self.linked_gateway()
+        gw.mmdvm.transmit("N1ADJ", "/INFO", frames=2)
+        self.assertEqual(len(self.refl.collect(1.0, is_stream)), 2)
 
     def test_info_is_not_forwarded(self):
         gw = self.linked_gateway()
