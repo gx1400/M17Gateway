@@ -105,6 +105,28 @@ TEST(conf_relink_after_disc)
 	CHECK_EQ(sample.getNetworkRelinkAfterDisc(), 0U);
 }
 
+// The listen addresses are empty unless set: every interface, as before they could be set
+TEST(conf_listen_addresses)
+{
+	CTempFile none("[General]\nLocalPort=17010\n[Remote Commands]\nEnable=1\n");
+	CConf confNone(none.path());
+	CHECK(confNone.read());
+	CHECK_EQ(confNone.getMyAddress(), std::string(""));
+	CHECK_EQ(confNone.getRemoteCommandsAddress(), std::string(""));
+
+	CTempFile set("[General]\nLocalAddress=127.0.0.1\n[Remote Commands]\nAddress=::1\n");
+	CConf conf(set.path());
+	CHECK(conf.read());
+	CHECK_EQ(conf.getMyAddress(), std::string("127.0.0.1"));
+	CHECK_EQ(conf.getRemoteCommandsAddress(), std::string("::1"));
+
+	// The sample file leaves both unset
+	CConf sample(SOURCE_DIR "/M17Gateway.ini");
+	CHECK(sample.read());
+	CHECK_EQ(sample.getMyAddress(), std::string(""));
+	CHECK_EQ(sample.getRemoteCommandsAddress(), std::string(""));
+}
+
 TEST(conf_missing_file)
 {
 	CConf conf("/nonexistent/M17Gateway.ini");

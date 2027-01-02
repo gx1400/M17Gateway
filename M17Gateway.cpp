@@ -380,7 +380,7 @@ int CM17Gateway::run()
 
 	createGPS();
 
-	CRptNetwork* localNetwork = new CRptNetwork(m_conf.getMyPort(), m_conf.getRptAddress(), m_conf.getRptPort(), m_conf.getDebug());
+	CRptNetwork* localNetwork = new CRptNetwork(m_conf.getMyPort(), m_conf.getRptAddress(), m_conf.getRptPort(), m_conf.getDebug(), m_conf.getMyAddress());
 	ret = localNetwork->open();
 	if (!ret)
 		return 1;
@@ -389,7 +389,8 @@ int CM17Gateway::run()
 
 	CUDPSocket* remoteSocket = nullptr;
 	if (m_conf.getRemoteCommandsEnabled()) {
-		remoteSocket = new CUDPSocket(m_conf.getRemoteCommandsPort());
+		// With no Address, the remote commands are heard on every interface, as before
+		remoteSocket = new CUDPSocket(m_conf.getRemoteCommandsAddress(), m_conf.getRemoteCommandsPort());
 		ret = remoteSocket->open();
 		if (!ret) {
 			delete remoteSocket;
