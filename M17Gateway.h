@@ -62,6 +62,25 @@ struct MQTTCommand {
 	bool         m_retained;
 };
 
+// Counted from the start and never reset, for the telemetry message
+struct M17Counters {
+	unsigned long long m_linkAttempts;
+	unsigned long long m_linkAccepted;
+	unsigned long long m_linkRefused;
+	unsigned long long m_linkTimeouts;
+	unsigned long long m_linkLost;
+	unsigned long long m_linkDisconnects;
+	unsigned long long m_rfFrames;
+	unsigned long long m_rfStreams;
+	unsigned long long m_rfPackets;
+	unsigned long long m_netFrames;
+	unsigned long long m_netStreams;
+	unsigned long long m_netPackets;
+	unsigned long long m_commandsAccepted;
+	unsigned long long m_commandsHeld;
+	unsigned long long m_commandsRefused;
+};
+
 class CM17Gateway
 {
 public:
@@ -97,6 +116,9 @@ private:
 	std::string      m_held;
 	std::string      m_started;
 	unsigned int     m_mqttConnects;
+	M17Counters      m_counters;
+	time_t           m_startTime;
+	time_t           m_linkedTime;
 
 	void createGPS();
 
@@ -124,6 +146,10 @@ private:
 	void writeStateLink();
 	void writeStateInfo();
 	void setHeld(const std::string& command);
+	// The counters and a few gauges, on <Name>/telemetry
+	void writeTelemetry(unsigned int hosts, unsigned int hostsAge);
+	// Whether the stream frame starts a stream, given the last one's id and whether it is still going
+	static bool startsStream(const unsigned char* frame, uint16_t& id, bool& open);
 	void queueCommand(const unsigned char* command, unsigned int length, bool retained);
 	bool nextCommand(MQTTCommand& command);
 	static void onCommand(const unsigned char* command, unsigned int length, bool retained);

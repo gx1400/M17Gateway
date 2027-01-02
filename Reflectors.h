@@ -24,6 +24,7 @@
 
 #include <vector>
 #include <string>
+#include <ctime>
 
 class CM17Reflector {
 public:
@@ -48,6 +49,10 @@ public:
 
 	CM17Reflector* find(const std::string& name);
 
+	// How many reflectors the hosts files gave, and how many seconds ago they were last read
+	unsigned int count() const;
+	unsigned int age() const;
+
 	void clock(unsigned int ms);
 
 private:
@@ -55,6 +60,7 @@ private:
 	std::string  m_hostsFile2;
 	std::vector<CM17Reflector*> m_reflectors;
 	CTimer       m_timer;
+	time_t       m_loaded;
 };
 
 #endif

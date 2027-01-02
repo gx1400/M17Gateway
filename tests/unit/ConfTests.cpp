@@ -94,6 +94,7 @@ TEST(conf_defaults)
 	CHECK(!conf.getMQTTAuthEnabled());
 	CHECK_EQ(conf.getMQTTName(), std::string("m17-gateway"));
 	CHECK(!conf.getMQTTRetainedCommands());
+	CHECK_EQ(conf.getMQTTTelemetry(), 60U);
 	CHECK_EQ(conf.getGPSDPort(), std::string("2947"));
 }
 
@@ -139,6 +140,24 @@ TEST(conf_mqtt_retained_commands)
 	CConf conf(on.path());
 	CHECK(conf.read());
 	CHECK(conf.getMQTTRetainedCommands());
+}
+
+// Telemetry is every minute unless told otherwise, 0 is off
+TEST(conf_mqtt_telemetry)
+{
+	CConf sample(SOURCE_DIR "/M17Gateway.ini");
+	CHECK(sample.read());
+	CHECK_EQ(sample.getMQTTTelemetry(), 60U);
+
+	CTempFile off("[General]\nCallsign=N1ADJ\n\n[MQTT]\nTelemetry=0\n");
+	CConf conf1(off.path());
+	CHECK(conf1.read());
+	CHECK_EQ(conf1.getMQTTTelemetry(), 0U);
+
+	CTempFile ten("[General]\nCallsign=N1ADJ\n\n[MQTT]\nTelemetry=10\n");
+	CConf conf2(ten.path());
+	CHECK(conf2.read());
+	CHECK_EQ(conf2.getMQTTTelemetry(), 10U);
 }
 
 // Without MQTT, APRS goes to this address and port over UDP

@@ -184,7 +184,10 @@ m_linkState(),
 m_linkSince(),
 m_held(),
 m_started(),
-m_mqttConnects(0U)
+m_mqttConnects(0U),
+m_counters(),
+m_startTime(0),
+m_linkedTime(0)
 {
 	CUDPSocket::startup();
 
@@ -577,6 +580,17 @@ int CM17Gateway::run()
 	stopWatch.start();
 
 	m_started = CUtils::createTimestamp();
+	::time(&m_startTime);
+
+	// The counters and a few gauges on <Name>/telemetry, every so many seconds. Not retained, and
+	// numbers only, with no callsigns: for graphs and alarms, not for reading.
+	CTimer telemetryTimer(1000U, m_conf.getMQTTTelemetry());
+	if (m_mqtt != nullptr && m_conf.getMQTTTelemetry() > 0U)
+		telemetryTimer.start();
+
+	// To tell where one stream ends and the next begins, each way
+	uint16_t rfStreamId = 0U, netStreamId = 0U;
+	bool rfStreamOpen = false, netStreamOpen = false;
 
 	LogMessage("M17Gateway-%s is starting", VERSION);
 	LogMessage("Built %s %s (GitID #%.7s)", __TIME__, __DATE__, gitversion);
@@ -634,6 +648,8 @@ int CM17Gateway::run()
 		command.erase(command.find_last_not_of(" \t\r\n") + 1U);
 
 		if (command.compare(0U, 9U, "Reflector") == 0) {
+			m_counters.m_commandsAccepted++;
+
 			// For the link event: how the command came
 			const std::string by = via.empty() ? "udp" : "mqtt";
 
@@ -705,12 +721,15 @@ int CM17Gateway::run()
 
 			return "";
 		} else if (command.compare(0U, 6U, "status") == 0) {
+			m_counters.m_commandsAccepted++;
 			return std::string("m17:") + ((m_network == nullptr) ? "n/a" : ((m_network->getStatus() == M17NET_STATUS::LINKED) ? "conn" : "disc"));
 		} else if (command.compare(0U, 4U, "host") == 0) {
+			m_counters.m_commandsAccepted++;
 			std::string ref(m_reflector);
 			std::replace(ref.begin(), ref.end(), ' ', '_');
 			return std::string("m17:\"") + (((m_network == nullptr) || (ref.length() == 0)) ? "NONE" : ref) + "\"";
 		} else {
+			m_counters.m_commandsRefused++;
 			CUtils::dump("Invalid remote command received", (const unsigned char*)command.c_str(), (unsigned int)command.length());
 			return "";
 		}
@@ -729,6 +748,7 @@ int CM17Gateway::run()
 					LogMessage("Remote command \"%s\" replaced by a newer one", heldCommand.c_str());
 				heldCommand = command;
 				heldVia     = via;
+				m_counters.m_commandsHeld++;
 				setHeld(heldCommand);
 				LogMessage("Remote command \"%s\"%s held until the channel is clear", heldCommand.c_str(), heldVia.c_str());
 				return "";
@@ -836,6 +856,11 @@ int CM17Gateway::run()
 			bool ret = m_network->read(buffer);
 			if (ret) {
 				activity.start();
+
+				m_counters.m_netFrames++;
+				if (startsStream(buffer, netStreamId, netStreamOpen))
+					m_counters.m_netStreams++;
+
 				CM17LSF lsf;
 				lsf.setNetwork(buffer + 6U);
 
@@ -917,6 +942,11 @@ int CM17Gateway::run()
 		bool ret = localNetwork->read(buffer);
 		if (ret) {
 			activity.start();
+
+			m_counters.m_rfFrames++;
+			if (startsStream(buffer, rfStreamId, rfStreamOpen))
+				m_counters.m_rfStreams++;
+
 			CM17LSF lsf;
 			lsf.setNetwork(buffer + 6U);
 
@@ -1051,6 +1081,7 @@ int CM17Gateway::run()
 		unsigned int packetLength = localNetwork->readPacket(packet);
 		if (packetLength > 0U) {
 			activity.start();
+			m_counters.m_rfPackets++;
 			CM17LSF lsf;
 			lsf.setNetwork(packet + 4U);
 
@@ -1090,6 +1121,7 @@ int CM17Gateway::run()
 			packetLength = m_network->readPacket(packet);
 			if (packetLength > 0U && !isProbeReply(packet, packetLength)) {
 				activity.start();
+				m_counters.m_netPackets++;
 				CM17LSF lsf;
 				lsf.setNetwork(packet + 4U);
 
@@ -1153,6 +1185,7 @@ int CM17Gateway::run()
 			if (command.m_length > REMOTE_COMMAND_MAX_LENGTH) {
 				// Its length and not its text, which could be anything, of any size
 				LogWarning("Remote command over MQTT refused, it has %u bytes and the most is %u", command.m_length, REMOTE_COMMAND_MAX_LENGTH);
+				m_counters.m_commandsRefused++;
 				continue;
 			}
 
@@ -1165,6 +1198,7 @@ int CM17Gateway::run()
 						*it = '.';
 				}
 				LogWarning("Remote command \"%s\" over MQTT ignored, it is a retained one ([MQTT] RetainedCommands)", text.c_str());
+				m_counters.m_commandsRefused++;
 				continue;
 			}
 
@@ -1192,6 +1226,12 @@ int CM17Gateway::run()
 			m_writer->clock(ms);
 
 		reflectors.clock(ms);
+
+		telemetryTimer.clock(ms);
+		if (telemetryTimer.isRunning() && telemetryTimer.hasExpired()) {
+			writeTelemetry(reflectors.count(), reflectors.age());
+			telemetryTimer.start();
+		}
 
 		localNetwork->clock(ms);
 
@@ -1389,6 +1429,23 @@ void CM17Gateway::writeJSONStatus(const std::string& message)
 // what made the change, and for a command or a radio, which way it came or who sent it.
 void CM17Gateway::writeJSONLink(const std::string& action, const std::string& reason, const std::string& cause, const std::string& by)
 {
+	// Counted for the telemetry. An attempt is each time the reflector is asked for a link.
+	if ((action == "linking" && reason != "established") || action == "relinking" || cause == "timeout")
+		m_counters.m_linkAttempts++;
+
+	if (cause == "accepted") {
+		m_counters.m_linkAccepted++;
+		::time(&m_linkedTime);
+	} else if (cause == "nack") {
+		m_counters.m_linkRefused++;
+	} else if (cause == "timeout") {
+		m_counters.m_linkTimeouts++;
+	} else if (cause == "lost") {
+		m_counters.m_linkLost++;
+	} else if (cause == "disc") {
+		m_counters.m_linkDisconnects++;
+	}
+
 #if !defined(NO_MQTT)
 	nlohmann::json json;
 
@@ -1518,10 +1575,70 @@ void CM17Gateway::writeStateInfo()
 	features["voice"]             = m_conf.getVoiceEnabled();
 	features["aprs"]              = m_conf.getAPRSEnabled();
 	features["gpsd"]              = m_conf.getGPSDEnabled();
+	features["telemetry"]         = m_conf.getMQTTTelemetry();
 	json["features"] = features;
 
 	publishObject(m_conf.getMQTTName(), "state/info", "info", json, true, MQTT_QOS::AT_LEAST_ONCE);
 #endif
+}
+
+// <Name>/telemetry, not retained, at the least quality of service: one that is lost is followed by
+// the next. Numbers only, counters from the start of the program and a few gauges, so it goes
+// straight into a time series database. No callsigns.
+void CM17Gateway::writeTelemetry(unsigned int hosts, unsigned int hostsAge)
+{
+#if !defined(NO_MQTT)
+	if (m_mqtt == nullptr)
+		return;
+
+	time_t now;
+	::time(&now);
+
+	bool linked = (m_status == M17_STATUS::LINKED) || (m_status == M17_STATUS::ECHO && m_oldStatus == M17_STATUS::LINKED);
+
+	nlohmann::json json;
+
+	json["timestamp"]         = CUtils::createTimestamp();
+	json["uptime"]            = (now > m_startTime) ? (unsigned long long)(now - m_startTime) : 0ULL;
+	json["linked"]            = linked ? 1 : 0;
+	json["link_uptime"]       = (linked && now > m_linkedTime) ? (unsigned long long)(now - m_linkedTime) : 0ULL;
+	json["link_attempts"]     = m_counters.m_linkAttempts;
+	json["link_accepted"]     = m_counters.m_linkAccepted;
+	json["link_refused"]      = m_counters.m_linkRefused;
+	json["link_timeouts"]     = m_counters.m_linkTimeouts;
+	json["link_lost"]         = m_counters.m_linkLost;
+	json["link_disconnects"]  = m_counters.m_linkDisconnects;
+	json["rf_frames"]         = m_counters.m_rfFrames;
+	json["rf_streams"]        = m_counters.m_rfStreams;
+	json["rf_packets"]        = m_counters.m_rfPackets;
+	json["net_frames"]        = m_counters.m_netFrames;
+	json["net_streams"]       = m_counters.m_netStreams;
+	json["net_packets"]       = m_counters.m_netPackets;
+	json["commands_accepted"] = m_counters.m_commandsAccepted;
+	json["commands_held"]     = m_counters.m_commandsHeld;
+	json["commands_refused"]  = m_counters.m_commandsRefused;
+	json["hosts"]             = hosts;
+	json["hosts_age"]         = hostsAge;
+	json["mqtt_connects"]     = m_mqtt->connects();
+
+	publishObject(m_conf.getMQTTName(), "telemetry", "telemetry", json, false, MQTT_QOS::AT_MODE_ONCE);
+#endif
+}
+
+bool CM17Gateway::startsStream(const unsigned char* frame, uint16_t& id, bool& open)
+{
+	assert(frame != nullptr);
+
+	uint16_t frameId = (frame[4U] << 8) + (frame[5U] << 0);
+	uint16_t fn      = (frame[34U] << 8) + (frame[35U] << 0);
+
+	// A new id, or the same one after a last frame. A stream whose last frame was lost ends at the next one.
+	bool starts = !open || frameId != id;
+
+	id   = frameId;
+	open = (fn & 0x8000U) == 0U;
+
+	return starts;
 }
 
 // A Reflector command held until the channel is clear, or none: it shows in the link state
