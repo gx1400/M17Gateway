@@ -1,0 +1,410 @@
+# Copyright (C) 2027 by NZ0P
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; either version 2 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+
+"""Black-box tests of the real M17Gateway binary against a fake reflector and a fake MMDVMHost.
+
+They pin what the gateway does today, so a later change shows which behaviour it touches.
+
+    python3 tests/e2e/run.py ./M17Gateway [unittest arguments, e.g. -k echo]
+"""
+
+import os
+import signal
+import sys
+import time
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from fakes import (FakeReflector, Gateway, decode_callsign, encode_callsign, frame_fields,  # noqa: E402
+                   packet, stream_frame)
+
+BINARY = None
+SOURCE_DIR = None
+
+LINK_CALLSIGN = "N1ADJ   H"
+
+
+def is_stream(d):
+    return d[:4] == b"M17 "
+
+
+def is_packet(d):
+    return d[:4] == b"M17P"
+
+
+def is_user_packet(d):
+    """An M17P that isn't the gateway's PARROT probe."""
+    return is_packet(d) and decode_callsign(d[4:10]) != "PARROT"
+
+
+class GatewayTest(unittest.TestCase):
+    def setUp(self):
+        self.refl = FakeReflector()
+        self.refl2 = FakeReflector()
+        self.gateways = []
+
+    def failed(self):
+        result = getattr(self._outcome, "result", None)
+        if result is None:
+            return False
+        return any(test is self for test, _ in result.failures + result.errors)
+
+    def tearDown(self):
+        # Runs after the test's own outcome is recorded, so the gateway's output can go with a failure
+        self.addCleanup(self.dump_logs)
+        for gw in self.gateways:
+            gw.stop()
+
+    def dump_logs(self):
+        failed = self.failed()
+        for gw in self.gateways:
+            gw.stop()
+            gw.mmdvm.close()
+            if failed or os.environ.get("E2E_SHOW_LOG"):
+                sys.stderr.write(f"\n--- gateway output ({self.id()}) ---\n{gw.output()}\n")
+        self.refl.close()
+        self.refl2.close()
+
+    def gateway(self, **kw):
+        kw.setdefault("hosts", {"M17-M17": self.refl.port, "M17-TWO": self.refl2.port})
+        gw = Gateway(BINARY, **kw)
+        self.gateways.append(gw)
+        return gw.__enter__()
+
+    def linked_gateway(self, **kw):
+        """A gateway linked at startup to M17-M17 C, with the PARROT probe answered (a current reflector)."""
+        gw = self.gateway(startup="M17-M17_C", **kw)
+        self.assertIsNotNone(self.refl.accept(), "no CONN at startup")
+        self.assertIsNotNone(self.refl.answer_probe(), "no PARROT probe after linking")
+        return gw
+
+
+class StartupTest(GatewayTest):
+    def test_links_to_the_startup_reflector(self):
+        self.gateway(startup="M17-M17_C")
+        conn = self.refl.wait_conn()
+        self.assertIsNotNone(conn)
+        self.assertEqual(len(conn), 11)
+        self.assertEqual(decode_callsign(conn[4:10]), LINK_CALLSIGN)
+        self.assertEqual(conn[10:11], b"C")
+
+    def test_status_and_host_when_linked(self):
+        gw = self.linked_gateway()
+        self.assertEqual(gw.command("status"), "m17:conn")
+        self.assertEqual(gw.command("host"), 'm17:"M17-M17_C"')
+
+    def test_status_and_host_without_a_reflector(self):
+        gw = self.gateway()
+        self.assertEqual(gw.command("status"), "m17:disc")
+        self.assertEqual(gw.command("host"), 'm17:"NONE"')
+        self.assertIsNone(self.refl.recv(0.5))
+
+    # Current behaviour, parity requirement 15: an unknown startup reflector is dropped without a
+    # word, and the gateway runs unlinked
+    def test_unknown_startup_reflector_runs_unlinked(self):
+        gw = self.gateway(startup="M17-XXX_C")
+        self.assertIsNone(self.refl.recv(1.0))
+        self.assertEqual(gw.command("status"), "m17:disc")
+        self.assertEqual(gw.command("host"), 'm17:"NONE"')
+        self.assertIsNone(gw.proc.poll(), "the gateway exited")
+
+    def test_conn_is_resent_until_answered(self):
+        self.gateway(startup="M17-M17_C")
+        self.assertIsNotNone(self.refl.wait_conn())
+        start = time.monotonic()
+        self.assertIsNotNone(self.refl.wait_conn(timeout=5.0))
+        self.assertGreater(time.monotonic() - start, 2.0)
+
+    def test_nack_stops_the_link(self):
+        gw = self.gateway(startup="M17-M17_C")
+        self.assertIsNotNone(self.refl.wait_conn())
+        self.refl.send(b"NACK")
+        self.assertIsNone(self.refl.recv_until(lambda d: d[:4] == b"CONN", timeout=4.0))
+        self.assertEqual(gw.command("status"), "m17:disc")
+
+    def test_ping_gets_pong(self):
+        self.linked_gateway()
+        self.refl.send(self.refl.control("PING"))
+        pong = self.refl.recv_until(lambda d: d[:4] == b"PONG")
+        self.assertIsNotNone(pong)
+        self.assertEqual(decode_callsign(pong[4:10]), LINK_CALLSIGN)
+
+    def test_stop_sends_disc(self):
+        gw = self.linked_gateway()
+        gw.stop()
+        self.assertIsNotNone(self.refl.recv_until(lambda d: d[:4] == b"DISC", timeout=3.0))
+
+    def test_pings_mmdvm(self):
+        gw = self.gateway()
+        self.assertIsNotNone(gw.mmdvm.recv_until(lambda d: d[:4] == b"PING", timeout=7.0))
+
+
+class RemoteCommandTest(GatewayTest):
+    def test_reflector_command_links(self):
+        gw = self.gateway()
+        gw.command("Reflector M17-TWO A", reply=False)
+        conn = self.refl2.wait_conn()
+        self.assertIsNotNone(conn)
+        self.assertEqual(conn[10:11], b"A")
+        self.refl2.send(b"ACKN")
+        time.sleep(0.3)
+        self.assertEqual(gw.command("status"), "m17:conn")
+        self.assertEqual(gw.command("host"), 'm17:"M17-TWO_A"')
+
+    def test_reflector_command_underscore_form(self):
+        gw = self.gateway()
+        gw.command("Reflector M17-TWO_B", reply=False)
+        conn = self.refl2.wait_conn()
+        self.assertIsNotNone(conn)
+        self.assertEqual(conn[10:11], b"B")
+
+    def test_reflector_command_switches(self):
+        gw = self.linked_gateway()
+        gw.command("Reflector M17-TWO A", reply=False)
+        self.assertIsNotNone(self.refl.recv_until(lambda d: d[:4] == b"DISC"))
+        self.assertIsNotNone(self.refl2.wait_conn())
+
+    def test_empty_reflector_command_unlinks(self):
+        gw = self.linked_gateway()
+        gw.command("Reflector", reply=False)
+        self.assertIsNotNone(self.refl.recv_until(lambda d: d[:4] == b"DISC"))
+        self.refl.send(b"DISC")
+        time.sleep(0.3)
+        self.assertEqual(gw.command("status"), "m17:disc")
+        self.assertEqual(gw.command("host"), 'm17:"NONE"')
+
+    # An unknown reflector drops the current link (M17Gateway's behaviour, which m17-gateway copies)
+    def test_unknown_reflector_drops_the_link(self):
+        gw = self.linked_gateway()
+        gw.command("Reflector M17-XXX C", reply=False)
+        self.assertIsNotNone(self.refl.recv_until(lambda d: d[:4] == b"DISC"))
+        self.assertEqual(gw.command("host"), 'm17:"NONE"')
+
+    def test_relink_to_the_reflector_just_left(self):
+        gw = self.linked_gateway()
+        gw.command("Reflector", reply=False)
+        self.assertIsNotNone(self.refl.recv_until(lambda d: d[:4] == b"DISC"))
+        self.refl.send(b"DISC")
+        time.sleep(0.3)
+        gw.command("Reflector M17-M17 C", reply=False)
+        self.assertIsNotNone(self.refl.wait_conn())
+
+    def test_unknown_command_gets_no_answer(self):
+        gw = self.gateway()
+        self.assertIsNone(gw.command("bogus", timeout=0.5))
+        self.assertIsNone(gw.proc.poll())
+
+    def test_remote_commands_off(self):
+        gw = self.gateway(remote=False)
+        self.assertIsNone(gw.command("status", timeout=0.5))
+
+
+class StreamTest(GatewayTest):
+    def test_rf_voice_goes_to_the_reflector(self):
+        gw = self.linked_gateway()
+        gw.mmdvm.transmit("N1ADJ", "ALL      ", frames=3)
+        frames = self.refl.collect(1.0, is_stream)
+        self.assertEqual(len(frames), 3)
+        for i, f in enumerate(frames):
+            fields = frame_fields(f)
+            self.assertEqual(fields["src"], "N1ADJ")
+            self.assertEqual(fields["dst"], "ALL      ")
+            self.assertEqual(fields["fn"] & 0x7FFF, i)
+            # MMDVMHost sends a zero CRC; the gateway fills it in
+            self.assertTrue(fields["crc_ok"], f"frame {i} has a bad CRC")
+        self.assertTrue(frame_fields(frames[-1])["fn"] & 0x8000)
+
+    def test_rf_voice_to_a_callsign_goes_unchanged(self):
+        gw = self.linked_gateway()
+        gw.mmdvm.transmit("N1ADJ", "NZ0P", frames=2)
+        frames = self.refl.collect(1.0, is_stream)
+        self.assertEqual(len(frames), 2)
+        self.assertEqual(frame_fields(frames[0])["dst"], "NZ0P")
+
+    # A reflector that doesn't answer the PARROT probe is a legacy one: broadcasts are
+    # readdressed to the reflector and module
+    def test_legacy_reflector_gets_the_reflector_as_destination(self):
+        gw = self.gateway(startup="M17-M17_C")
+        self.assertIsNotNone(self.refl.accept())
+        probes = self.refl.collect(5.5, is_packet)
+        self.assertEqual(len(probes), 3, "three PARROT probes")
+        gw.mmdvm.transmit("N1ADJ", "ALL      ", frames=2)
+        frames = self.refl.collect(1.0, is_stream)
+        self.assertEqual(len(frames), 2)
+        self.assertEqual(frame_fields(frames[0])["dst"], "M17-M17 C")
+        self.assertTrue(frame_fields(frames[0])["crc_ok"])
+
+    def test_no_voice_to_the_reflector_when_unlinked(self):
+        gw = self.gateway()
+        gw.mmdvm.transmit("N1ADJ", "ALL      ", frames=2)
+        self.assertEqual(self.refl.collect(0.5, is_stream), [])
+
+    # Current behaviour: the destination is rewritten with setDest("ALL"), which encodes the
+    # three letters ALL in base 40, not the broadcast address 0xFFFFFFFFFFFF
+    def test_reflector_voice_goes_to_rf_addressed_to_all(self):
+        gw = self.linked_gateway()
+        for fn in range(3):
+            self.refl.send(stream_frame("G4KLX", "M17-M17 C", fn, last=(fn == 2)))
+            time.sleep(0.04)
+        frames = gw.mmdvm.collect(1.0, is_stream)
+        self.assertEqual(len(frames), 3)
+        self.assertEqual(frame_fields(frames[0])["src"], "G4KLX")
+        self.assertEqual(frames[0][6:12], encode_callsign("ALL"))
+
+    def test_rf_drop_is_not_forwarded(self):
+        gw = self.linked_gateway(extra={"General": {"RFDrop": "CTRL"}})
+        gw.mmdvm.transmit("N1ADJ", "CTRL", frames=2)
+        self.assertEqual(self.refl.collect(0.6, is_stream), [])
+        self.assertEqual(gw.mmdvm.collect(0.2, is_stream), [])
+
+
+class EchoTest(GatewayTest):
+    def test_echo_plays_back_locally(self):
+        gw = self.linked_gateway()
+        gw.mmdvm.transmit("N1ADJ", "ECHO", frames=5)
+        frames = gw.mmdvm.collect(4.0, is_stream)
+        self.assertEqual(len(frames), 5)
+        self.assertEqual([frame_fields(f)["payload"] for f in frames],
+                         [bytes([fn]) * 16 for fn in range(5)])
+        # Not sent to the reflector
+        self.assertEqual(self.refl.collect(0.2, is_stream), [])
+
+    def test_echo_works_without_a_reflector(self):
+        gw = self.gateway()
+        gw.mmdvm.transmit("N1ADJ", "ECHO", frames=3)
+        self.assertEqual(len(gw.mmdvm.collect(4.0, is_stream)), 3)
+
+    def test_echo_packet_comes_back(self):
+        gw = self.linked_gateway()
+        sent = packet("N1ADJ", "ECHO", "hello")
+        gw.mmdvm.send_packet(sent)
+        back = gw.mmdvm.recv_until(is_packet, timeout=3.0)
+        self.assertEqual(back, sent)
+        self.assertEqual(self.refl.collect(0.2, is_user_packet), [])
+
+    # Only the bare forms are commands today (parity requirement 10 adds /ECHO and #ECHO)
+    def test_hash_echo_is_forwarded(self):
+        gw = self.linked_gateway()
+        gw.mmdvm.transmit("N1ADJ", "#ECHO", frames=2)
+        self.assertEqual(len(self.refl.collect(1.0, is_stream)), 2)
+
+
+class PacketTest(GatewayTest):
+    def test_rf_packet_goes_to_the_reflector(self):
+        gw = self.linked_gateway()
+        sent = packet("N1ADJ", "NZ0P", "hi")
+        gw.mmdvm.send_packet(sent)
+        self.assertEqual(self.refl.recv_until(is_user_packet), sent)
+
+    def test_reflector_packet_goes_to_rf(self):
+        gw = self.linked_gateway()
+        sent = packet("G4KLX", "N1ADJ", "hi")
+        self.refl.send(sent)
+        got = gw.mmdvm.recv_until(is_packet)
+        self.assertIsNotNone(got)
+        self.assertEqual(decode_callsign(got[4:10]), "N1ADJ")
+        self.assertEqual(decode_callsign(got[10:16]), "G4KLX")
+
+    def test_no_packets_to_a_legacy_reflector(self):
+        gw = self.gateway(startup="M17-M17_C")
+        self.assertIsNotNone(self.refl.accept())
+        self.refl.collect(5.5, is_packet)  # the unanswered probes
+        gw.mmdvm.send_packet(packet("N1ADJ", "NZ0P", "hi"))
+        self.assertEqual(self.refl.collect(0.5, is_user_packet), [])
+
+
+class RFCommandTest(GatewayTest):
+    def test_rf_link_command(self):
+        gw = self.gateway()
+        gw.mmdvm.transmit("N1ADJ", "M17-TWO B", frames=3)
+        conn = self.refl2.wait_conn()
+        self.assertIsNotNone(conn)
+        self.assertEqual(conn[10:11], b"B")
+        # Once per transmission: one CONN for the three frames (then the 3 s resend)
+        self.assertIsNone(self.refl2.recv_until(lambda d: d[:4] == b"CONN", timeout=1.5))
+
+    def test_rf_unlink_command(self):
+        gw = self.linked_gateway()
+        gw.mmdvm.transmit("N1ADJ", "UNLINK", frames=2)
+        self.assertIsNotNone(self.refl.recv_until(lambda d: d[:4] == b"DISC"))
+
+    def test_rf_link_to_the_current_reflector_is_a_transmission(self):
+        gw = self.linked_gateway()
+        gw.mmdvm.transmit("N1ADJ", "M17-M17 C", frames=2)
+        self.assertEqual(len(self.refl.collect(1.0, is_stream)), 2)
+        self.assertIsNone(self.refl.recv_until(lambda d: d[:4] in (b"CONN", b"DISC"), timeout=0.5))
+
+    def test_info_is_not_forwarded(self):
+        gw = self.linked_gateway()
+        gw.mmdvm.transmit("N1ADJ", "INFO", frames=2)
+        self.assertEqual(self.refl.collect(0.6, is_stream), [])
+
+
+class VoiceTest(GatewayTest):
+    def audio(self):
+        return os.path.join(SOURCE_DIR, "Audio")
+
+    def test_info_speaks_the_link_state(self):
+        gw = self.linked_gateway(voice=True, audio_dir=self.audio())
+        gw.mmdvm.collect(4.0, is_stream)  # the "linked to" announcement at startup
+        gw.mmdvm.transmit("N1ADJ", "INFO", frames=2)
+        frames = gw.mmdvm.collect(12.0, is_stream)
+        self.assertGreater(len(frames), 10, "no spoken reply to INFO")
+        fields = frame_fields(frames[0])
+        self.assertEqual(fields["src"], "N1ADJ")
+        self.assertEqual(fields["dst"], "INFO")
+        last = [f for f in frames if frame_fields(f)["fn"] & 0x8000]
+        self.assertEqual(len(last), 1, f"{len(frames)} frames, {len(last)} marked last")
+        self.assertIs(frames[-1], last[0])
+
+    def test_no_voice_when_disabled(self):
+        gw = self.linked_gateway(voice=False)
+        gw.mmdvm.transmit("N1ADJ", "INFO", frames=2)
+        self.assertEqual(gw.mmdvm.collect(2.0, is_stream), [])
+
+
+class RevertTest(GatewayTest):
+    def test_revert_to_the_startup_reflector_after_the_hang_time(self):
+        gw = self.linked_gateway(revert=True, hang_time=2)
+        gw.command("Reflector M17-TWO A", reply=False)
+        self.assertIsNotNone(self.refl2.accept())
+        self.assertIsNotNone(self.refl.wait_conn(timeout=6.0), "no return to the startup reflector")
+
+    def test_no_revert_when_off(self):
+        gw = self.linked_gateway(revert=False, hang_time=2)
+        gw.command("Reflector M17-TWO A", reply=False)
+        self.assertIsNotNone(self.refl2.accept())
+        self.assertIsNone(self.refl.wait_conn(timeout=4.0))
+
+
+class SignalTest(GatewayTest):
+    # SIGHUP restarts the gateway in the same process, reading the configuration again
+    def test_sighup_restarts_and_relinks(self):
+        gw = self.linked_gateway()
+        gw.proc.send_signal(signal.SIGHUP)
+        self.assertIsNotNone(self.refl.wait_conn(timeout=5.0))
+        self.assertIsNone(gw.proc.poll())
+
+
+def main():
+    global BINARY, SOURCE_DIR
+    if len(sys.argv) < 2:
+        sys.stderr.write(__doc__)
+        return 2
+    BINARY = os.path.abspath(sys.argv[1])
+    SOURCE_DIR = os.path.dirname(BINARY)
+    unittest.main(argv=[sys.argv[0]] + sys.argv[2:], verbosity=2)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

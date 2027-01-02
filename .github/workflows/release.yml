@@ -1,0 +1,250 @@
+name: Release
+
+# Builds, tests and publishes a release: binaries for Debian bookworm and trixie (Raspberry Pi OS
+# and the hotspot images built on them), each for amd64, arm64 and armhf, plain and with gpsd,
+# with SHA256SUMS and build provenance attestations.
+#
+# - Pushing a vX.Y.Z tag releases that tag.
+# - The Tag workflow calls this with a new version and a commit. The tag is only created once
+#   every build and test has passed, so a failed release leaves no tag behind.
+# - Running it by hand with an existing tag rebuilds that tag's release (assets are replaced).
+# - A pull request that touches the release build runs every build and test, and publishes nothing.
+
+on:
+  push:
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]+"
+      - "v[0-9]+.[0-9]+.[0-9]+-*"
+  pull_request:
+    paths:
+      - ".github/workflows/release.yml"
+      - "ci/**"
+      - "Makefile"
+  workflow_call:
+    inputs:
+      tag:
+        description: Release version, vX.Y.Z[-PRERELEASE]
+        type: string
+        required: true
+      sha:
+        description: Commit to tag; empty to release an existing tag
+        type: string
+        required: false
+        default: ""
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing tag to rebuild, vX.Y.Z[-PRERELEASE]
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  resolve:
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+      sha: ${{ steps.resolve.outputs.sha }}
+      create: ${{ steps.resolve.outputs.create }}
+      prerelease: ${{ steps.resolve.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Check the version and find the commit
+        id: resolve
+        env:
+          # Inputs go through the environment, never into the script text
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_SHA: ${{ inputs.sha }}
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          EVENT: ${{ github.event_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT" = "pull_request" ]; then
+            # A trial build of the pull request's merge commit; nothing is tagged or published
+            {
+              echo "tag=v0.0.0-pr.$PR_NUMBER"
+              echo "sha=$SHA"
+              echo "create=false"
+              echo "prerelease=true"
+            } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          tag=${INPUT_TAG:-}
+          if [ -z "$tag" ] && [ "$REF_TYPE" = "tag" ]; then
+            tag=$REF_NAME
+          fi
+          if ! [[ $tag =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::'$tag' is not a semantic version tag (vMAJOR.MINOR.PATCH[-PRERELEASE])"
+            exit 1
+          fi
+
+          if [ -n "${INPUT_SHA:-}" ]; then
+            if ! [[ $INPUT_SHA =~ ^[0-9a-f]{40}$ ]]; then
+              echo "::error::'$INPUT_SHA' is not a full commit hash"
+              exit 1
+            fi
+            if git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
+              echo "::error::$tag already exists"
+              exit 1
+            fi
+            git cat-file -e "$INPUT_SHA^{commit}"
+            sha=$INPUT_SHA
+            create=true
+          else
+            if ! sha=$(git rev-parse -q --verify "refs/tags/$tag^{commit}"); then
+              echo "::error::there is no tag $tag"
+              exit 1
+            fi
+            create=false
+          fi
+
+          prerelease=false
+          [[ $tag == *-* ]] && prerelease=true
+
+          {
+            echo "tag=$tag"
+            echo "sha=$sha"
+            echo "create=$create"
+            echo "prerelease=$prerelease"
+          } >> "$GITHUB_OUTPUT"
+          echo "Releasing $tag from $sha (new tag: $create, pre-release: $prerelease)" >> "$GITHUB_STEP_SUMMARY"
+
+  build:
+    needs: resolve
+    runs-on: ubuntu-24.04
+    # Each Debian release's own compiler and libraries, so a binary runs on the release it's named
+    # for: one built on trixie needs trixie's glibc, and a gpsd build needs that release's libgps
+    container: debian:${{ matrix.debian }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      fail-fast: true
+      matrix:
+        debian: [bookworm, trixie]
+        arch: [amd64, arm64, armhf]
+        variant: [plain, gpsd]
+    name: build (${{ matrix.debian }}, ${{ matrix.arch }}, ${{ matrix.variant }})
+    steps:
+      - name: Install build dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends git ca-certificates
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # A commit hash checked in the resolve job
+          ref: ${{ needs.resolve.outputs.sha }}
+
+      - name: Install the toolchain
+        run: ci/deps.sh "${{ matrix.arch }}"
+
+      - name: Build, test and package
+        env:
+          TAG: ${{ needs.resolve.outputs.tag }}
+        run: |
+          # The Makefile runs git for the version, and the container's user doesn't own the checkout
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          ci/build.sh "$TAG" "${{ matrix.arch }}" "${{ matrix.variant }}" dist
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-${{ matrix.debian }}-${{ matrix.arch }}-${{ matrix.variant }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: [resolve, build]
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+          fetch-depth: 0
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+
+      - name: Checksums
+        working-directory: dist
+        run: |
+          sha256sum -- *.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/*.tar.gz
+
+      - name: Tag the commit
+        if: needs.resolve.outputs.create == 'true'
+        env:
+          TAG: ${{ needs.resolve.outputs.tag }}
+          SHA: ${{ needs.resolve.outputs.sha }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898333+github-actions[bot]@users.noreply.github.com"
+          git tag -a "$TAG" "$SHA" -m "M17Gateway $TAG"
+          git push origin "refs/tags/$TAG"
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.resolve.outputs.tag }}
+          SHA: ${{ needs.resolve.outputs.sha }}
+          PRERELEASE: ${{ needs.resolve.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          date=$(sed -n 's/.*VERSION = "\(.*\)".*/\1/p' Version.h)
+          cat > notes.md <<EOF
+          Built from \`${SHA:0:7}\`. The program's own version string stays \`$date\` (\`Version.h\`); \`-v\` also prints the commit.
+
+          Pick the archive for the Debian release your system is built on (\`grep VERSION_CODENAME /etc/os-release\`):
+
+          | Release | Systems | Notes |
+          |---|---|---|
+          | \`bookworm\` | Raspberry Pi OS 12, Pi-Star 4.3 | also runs on trixie, except the gpsd build |
+          | \`trixie\` | Raspberry Pi OS 13, current WPSD | needs trixie or newer |
+
+          | Part of the name | For |
+          |---|---|
+          | \`armhf\` | 32-bit Raspberry Pi OS (Pi Zero, 2, 3 and most hotspot images) |
+          | \`arm64\` | 64-bit Raspberry Pi OS and other arm64 systems |
+          | \`amd64\` | x86-64 PCs |
+          | \`plain\` | no GPS |
+          | \`gpsd\` | \`[GPSD]\` support; needs that release's libgps (\`libgps28\` on bookworm, \`libgps30t64\` on trixie) |
+
+          Each archive has the binary, \`M17Gateway.ini\`, \`Audio/\`, \`M17HostsUpdate.sh\`, the systemd unit and a \`VERSION\` file that lists what the binary needs. Check downloads with \`sha256sum -c SHA256SUMS --ignore-missing\`, and their build provenance with \`gh attestation verify <file> --repo $GITHUB_REPOSITORY\`.
+          EOF
+
+          flags=()
+          [ "$PRERELEASE" = "true" ] && flags+=(--prerelease)
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* --verify-tag --title "M17Gateway $TAG" \
+              --notes-file notes.md --generate-notes "${flags[@]}"
+          fi
+          echo "Published $TAG: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/$TAG" >> "$GITHUB_STEP_SUMMARY"

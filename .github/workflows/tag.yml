@@ -1,0 +1,74 @@
+name: Tag
+
+# Makes a new release: works out the next version from the newest vX.Y.Z tag, then runs the
+# Release workflow on the chosen branch's current commit. The tag is created only after every
+# build and test passes.
+
+on:
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: Which part of the version to raise
+        type: choice
+        options: [patch, minor, major]
+        default: patch
+      version:
+        description: Or an exact version (required for the first release, e.g. v1.0.0; allows v1.1.0-rc.1)
+        type: string
+        required: false
+        default: ""
+      branch:
+        description: Branch to release
+        type: string
+        required: false
+        default: main
+
+permissions:
+  contents: read
+
+jobs:
+  version:
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.next.outputs.tag }}
+      sha: ${{ steps.next.outputs.sha }}
+    steps:
+      - name: Check the branch
+        env:
+          BRANCH: ${{ inputs.branch }}
+        run: |
+          if ! [[ $BRANCH =~ ^[A-Za-z0-9._/-]+$ ]] || [[ $BRANCH == *..* ]]; then
+            echo "::error::'$BRANCH' is not a branch name"
+            exit 1
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Checked in the step above
+          ref: ${{ inputs.branch }}
+          fetch-depth: 0
+
+      - name: Work out the version
+        id: next
+        env:
+          BUMP: ${{ inputs.bump }}
+          VERSION: ${{ inputs.version }}
+          BRANCH: ${{ inputs.branch }}
+        run: |
+          set -euo pipefail
+          tag=$(ci/next-version.sh "$BUMP" "$VERSION")
+          sha=$(git rev-parse HEAD)
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "Next release: $tag from $BRANCH at $sha" >> "$GITHUB_STEP_SUMMARY"
+
+  release:
+    needs: version
+    uses: ./.github/workflows/release.yml
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    with:
+      tag: ${{ needs.version.outputs.tag }}
+      sha: ${{ needs.version.outputs.sha }}
