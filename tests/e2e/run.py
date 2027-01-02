@@ -195,6 +195,25 @@ class StartupTest(GatewayTest):
         self.assertIsNotNone(self.refl2.accept())
         self.assertIsNone(self.refl.recv_until(lambda d: d[:4] == b"CONN", timeout=3.5))
 
+    # UNLINK from a radio during the wait means stay unlinked
+    def test_no_relink_after_disc_if_a_radio_sends_unlink(self):
+        gw = self.linked_gateway(extra={"Network": {"RelinkAfterDisc": 2}})
+        self.refl.send(b"DISC")
+        time.sleep(0.5)
+        gw.mmdvm.transmit("N1ADJ", "UNLINK", frames=3, stream_id=0x5555)
+        self.assertIsNone(self.refl.recv_until(lambda d: d[:4] == b"CONN", timeout=3.5))
+
+    # The wait ending while the echo is in use only delays the link
+    def test_relink_after_disc_waits_for_the_echo(self):
+        gw = self.linked_gateway(extra={"Network": {"RelinkAfterDisc": 2}})
+        self.refl.send(b"DISC")
+        time.sleep(1.2)
+        # Two seconds to ECHO, which are then played back: the wait ends in the middle
+        gw.mmdvm.transmit("N1ADJ", "ECHO", frames=50, stream_id=0x4444)
+        conn = self.refl.wait_conn(timeout=12.0)
+        self.assertIsNotNone(conn, "no CONN once the echo had finished")
+        self.assertEqual(conn[10:11], b"C")
+
     def test_stop_sends_disc(self):
         gw = self.linked_gateway()
         gw.stop()
@@ -654,6 +673,19 @@ class VoiceTest(GatewayTest):
         gw.mmdvm.transmit("N1ADJ", "INFO", frames=2, stream_id=0x2222)
         self.assertIn("Linked to M17-M17 C", meta_text(gw.mmdvm.collect(12.0, is_stream)))
 
+    # Linking again after a DISC is announced, and INFO says "linked" afterwards, not the
+    # "not linked" that was said at the DISC
+    def test_relink_after_disc_is_spoken_and_info_says_linked(self):
+        gw = self.linked_gateway(voice=True, audio_dir=self.audio(), extra={"Network": {"RelinkAfterDisc": 2}})
+        gw.mmdvm.collect(4.0, is_stream)
+        self.refl.send(b"DISC")
+        self.assertIsNotNone(self.refl.wait_conn(timeout=6.0), "no CONN after the DISC")
+        self.refl.send(b"ACKN")
+        self.refl.answer_probe()
+        self.assertIn("Linked to M17-M17 C", meta_text(gw.mmdvm.collect(8.0, is_stream)))
+        gw.mmdvm.transmit("N1ADJ", "INFO", frames=2, stream_id=0x3333)
+        self.assertIn("Linked to M17-M17 C", meta_text(gw.mmdvm.collect(12.0, is_stream)))
+
     def test_no_voice_when_disabled(self):
         gw = self.linked_gateway(voice=False)
         gw.mmdvm.transmit("N1ADJ", "INFO", frames=2)
@@ -666,6 +698,15 @@ class RevertTest(GatewayTest):
         gw.command("Reflector M17-TWO A", reply=False)
         self.assertIsNotNone(self.refl2.accept())
         self.assertIsNotNone(self.refl.wait_conn(timeout=6.0), "no return to the startup reflector")
+
+    # A startup reflector with no module isn't linked to at startup, so Revert doesn't link to it
+    # later either: with no startup reflector, Revert unlinks after the hang time
+    def test_no_revert_to_a_startup_reflector_without_a_module(self):
+        gw = self.gateway(startup="M17-M17", revert=True, hang_time=2)
+        gw.command("Reflector M17-TWO A", reply=False)
+        self.assertIsNotNone(self.refl2.accept())
+        self.assertIsNone(self.refl.wait_conn(timeout=4.0))
+        self.assertIsNotNone(self.refl2.recv_until(lambda d: d[:4] == b"DISC", timeout=2.0))
 
     def test_no_revert_when_off(self):
         gw = self.linked_gateway(revert=False, hang_time=2)

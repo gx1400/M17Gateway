@@ -537,6 +537,8 @@ int CM17Gateway::run()
 					voice->linkedTo(m_reflector);
 			} else {
 				LogWarning("Not linking at startup: %s has no module (A to Z) in [Network] Startup", startupReflector.c_str());
+				// Or Revert would link to it later, with that module
+				startupReflector.clear();
 			}
 		} else {
 			LogWarning("Not linking at startup: %s isn't in the hosts files", startupReflector.c_str());
@@ -763,6 +765,12 @@ int CM17Gateway::run()
 
 					if (voice != nullptr)
 						voice->unlinked();
+				}
+
+				// And no linking again to a reflector that disconnected the gateway
+				if (discTimer.isRunning()) {
+					LogMessage("Not linking to %s again, UNLINK sent by %s", discReflector.c_str(), src.c_str());
+					discTimer.stop();
 				}
 
 				triggerVoice = true;
@@ -1044,14 +1052,21 @@ int CM17Gateway::run()
 
 		hangTimer.clock(ms);
 		discTimer.clock(ms);
-		if (discTimer.isRunning() && discTimer.hasExpired()) {
+		// While the echo is recording or playing back, the status it returns to isn't known yet: wait for it
+		if (discTimer.isRunning() && discTimer.hasExpired() && m_status != M17_STATUS::ECHO) {
 			discTimer.stop();
 
 			// Not if the link was changed or dropped in the meantime
 			if (m_status == M17_STATUS::NOTLINKED && !m_reflector.empty() && m_reflector == discReflector) {
 				LogMessage("Linking again to %s, which disconnected the gateway", m_reflector.c_str());
-				m_status = M17_STATUS::LINKING;
+				m_status = m_oldStatus = M17_STATUS::LINKING;
 				m_network->link(m_reflector, m_addr, m_addrLen, m_module);
+
+				// "Not linked" was said at the DISC, so say this too, and have INFO say it from now on
+				if (voice != nullptr) {
+					voice->linkedTo(m_reflector);
+					voice->start();
+				}
 			}
 		}
 
