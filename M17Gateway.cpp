@@ -74,6 +74,7 @@ extern CMQTTConnection* m_mqtt;
 // changes its meaning or goes, not when one is added
 const unsigned int MQTT_SCHEMA = 1U;
 
+
 // {"<key>": body} on <Name>/<topic>
 static void publishObject(const std::string& name, const std::string& topic, const std::string& key, nlohmann::json& body, bool retain, MQTT_QOS qos)
 {
@@ -511,6 +512,9 @@ int CM17Gateway::run()
 		// <Name>/availability says online, retained, while the gateway is connected to the broker, and
 		// offline once it has stopped or the broker has lost it
 		m_mqtt->setAvailability("availability", "online", "offline");
+		// For a broker that isn't on this machine
+		if (m_conf.getMQTTTLSEnabled())
+			m_mqtt->setTLS(m_conf.getMQTTCAFile());
 		ret = m_mqtt->open();
 		if (!ret) {
 			delete m_mqtt;
@@ -591,6 +595,29 @@ int CM17Gateway::run()
 	// To tell where one stream ends and the next begins, each way
 	uint16_t rfStreamId = 0U, netStreamId = 0U;
 	bool rfStreamOpen = false, netStreamOpen = false;
+
+	// The stream from the reflector that is going: who it is from, its frames, and the frames that
+	// didn't come, by the gaps in the frame numbers. It ends with its last frame, or, that being
+	// lost, with the next stream or a second of silence.
+	bool streamEvents = m_conf.getMQTTStreamEvents();
+	std::string netSource;
+	unsigned int netFrames = 0U, netMissing = 0U, netLastMS = 0U;
+	uint16_t netExpected = 0U;
+	CStopWatch netWatch;
+	CTimer netStreamTimer(1000U, 1U);
+
+	auto endNetStream = [&](bool complete) {
+		if (netFrames == 0U)
+			return;
+
+		if (streamEvents)
+			writeStreamEvent(netSource, netLastMS + M17_FRAME_TIME, netFrames, netMissing, complete);
+
+		netFrames     = 0U;
+		netMissing    = 0U;
+		netStreamOpen = false;
+		netStreamTimer.stop();
+	};
 
 	LogMessage("M17Gateway-%s is starting", VERSION);
 	LogMessage("Built %s %s (GitID #%.7s)", __TIME__, __DATE__, gitversion);
@@ -858,11 +885,39 @@ int CM17Gateway::run()
 				activity.start();
 
 				m_counters.m_netFrames++;
-				if (startsStream(buffer, netStreamId, netStreamOpen))
-					m_counters.m_netStreams++;
-
 				CM17LSF lsf;
 				lsf.setNetwork(buffer + 6U);
+
+				bool wasOpen = netStreamOpen;
+				uint16_t netFn = ((buffer[34U] << 8) + (buffer[35U] << 0)) & 0x7FFFU;
+				if (startsStream(buffer, netStreamId, netStreamOpen)) {
+					// The one before never sent its last frame
+					bool nowOpen = netStreamOpen;
+					if (wasOpen)
+						endNetStream(false);
+					netStreamOpen = nowOpen;
+
+					m_counters.m_netStreams++;
+					netSource   = trim(lsf.getSource());
+					netExpected = netFn;	// Joined part of the way through, nothing before it is missing
+					netWatch.start();
+				}
+
+				// Frames between the one expected and this one didn't come. One that is far behind is a
+				// repeat or a late one, and a last frame may have no number of its own: not a gap.
+				uint16_t gap = (netFn - netExpected) & 0x7FFFU;
+				if (gap < 0x4000U) {
+					netMissing                   += gap;
+					m_counters.m_netFramesMissing += gap;
+					netExpected                   = (netFn + 1U) & 0x7FFFU;
+				}
+
+				netFrames++;
+				netLastMS = netWatch.elapsed();
+				netStreamTimer.start();
+
+				if (!netStreamOpen)
+					endNetStream(true);
 
 				if (n > 40U) {
 					// Change the type to show that it's callsign data
@@ -1240,6 +1295,10 @@ int CM17Gateway::run()
 		echo.clock(ms);
 
 		hangTimer.clock(ms);
+		netStreamTimer.clock(ms);
+		if (netStreamTimer.isRunning() && netStreamTimer.hasExpired())
+			endNetStream(false);
+
 		discTimer.clock(ms);
 		// While the echo is recording or playing back, the status it returns to isn't known yet: wait for it
 		if (discTimer.isRunning() && discTimer.hasExpired() && m_status != M17_STATUS::ECHO) {
@@ -1576,6 +1635,8 @@ void CM17Gateway::writeStateInfo()
 	features["aprs"]              = m_conf.getAPRSEnabled();
 	features["gpsd"]              = m_conf.getGPSDEnabled();
 	features["telemetry"]         = m_conf.getMQTTTelemetry();
+	features["stream_events"]     = m_conf.getMQTTStreamEvents();
+	features["tls"]               = m_conf.getMQTTTLSEnabled();
 	json["features"] = features;
 
 	publishObject(m_conf.getMQTTName(), "state/info", "info", json, true, MQTT_QOS::AT_LEAST_ONCE);
@@ -1614,6 +1675,7 @@ void CM17Gateway::writeTelemetry(unsigned int hosts, unsigned int hostsAge)
 	json["net_frames"]        = m_counters.m_netFrames;
 	json["net_streams"]       = m_counters.m_netStreams;
 	json["net_packets"]       = m_counters.m_netPackets;
+	json["net_frames_missing"] = m_counters.m_netFramesMissing;
 	json["commands_accepted"] = m_counters.m_commandsAccepted;
 	json["commands_held"]     = m_counters.m_commandsHeld;
 	json["commands_refused"]  = m_counters.m_commandsRefused;
@@ -1622,6 +1684,37 @@ void CM17Gateway::writeTelemetry(unsigned int hosts, unsigned int hostsAge)
 	json["mqtt_connects"]     = m_mqtt->connects();
 
 	publishObject(m_conf.getMQTTName(), "telemetry", "telemetry", json, false, MQTT_QOS::AT_MODE_ONCE);
+#endif
+}
+
+// <Name>/event/stream, not retained, with [MQTT] StreamEvents: one message for each stream from the
+// reflector when it ends. Off unless asked for, because it is the one message whose number grows
+// with the traffic. The totals are in the telemetry either way.
+void CM17Gateway::writeStreamEvent(const std::string& src, unsigned int ms, unsigned int frames, unsigned int missing, bool complete)
+{
+#if !defined(NO_MQTT)
+	if (m_mqtt == nullptr)
+		return;
+
+	nlohmann::json json;
+
+	json["timestamp"]      = CUtils::createTimestamp();
+	json["source"]         = "network";
+	json["src_callsign"]   = src;
+	json["duration"]       = double(ms / 100U) / 10.0;
+	json["frames"]         = frames;
+	json["frames_missing"] = missing;
+	json["complete"]       = complete;
+
+	if (m_reflector.length() == M17_CALLSIGN_LENGTH) {
+		json["reflector"] = trim(m_reflector.substr(0U, M17_CALLSIGN_LENGTH - 1U));
+
+		char module = m_reflector.at(M17_CALLSIGN_LENGTH - 1U);
+		if (module >= 'A' && module <= 'Z')
+			json["module"] = std::string(1U, module);
+	}
+
+	publishObject(m_conf.getMQTTName(), "event/stream", "stream", json, false, MQTT_QOS::AT_MODE_ONCE);
 #endif
 }
 

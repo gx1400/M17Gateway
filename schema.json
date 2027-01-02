@@ -62,6 +62,22 @@
 		"required": ["timestamp", "schema", "state", "cause"]
 	},
 
+	"event/stream": {
+		"$comment": "Published on <Name>/event/stream as {\"stream\": {...}}, not retained, with [MQTT] StreamEvents=1, when a stream from the reflector ends. source, src_callsign and duration are as in m17-gateway's M17 message.",
+		"type": "object",
+		"timestamp": {"$ref": "#/$defs/timestamp"},
+		"schema": {"$ref": "#/$defs/schema"},
+		"source": {"type": "string", "enum": ["network"]},
+		"src_callsign": {"type": "string"},
+		"reflector": {"$ref": "#/$defs/reflector"},
+		"module": {"$ref": "#/$defs/module"},
+		"duration": {"$comment": "Seconds, from the first frame received to the last", "type": "number"},
+		"frames": {"$comment": "Frames received", "type": "integer"},
+		"frames_missing": {"$comment": "Frames that didn't come, by the gaps in the frame numbers. Frames before the first one received, or after the last, can't be known.", "type": "integer"},
+		"complete": {"$comment": "Whether the stream's last frame came. If not, the stream was ended by the next one or by a second of silence.", "type": "boolean"},
+		"required": ["timestamp", "schema", "source", "src_callsign", "duration", "frames", "frames_missing", "complete"]
+	},
+
 	"telemetry": {
 		"$comment": "Published on <Name>/telemetry as {\"telemetry\": {...}}, not retained, every [MQTT] Telemetry seconds. Apart from the timestamp, numbers only. Counters count from the start of the program and never go back while it runs; uptime going back means it restarted. No callsigns.",
 		"type": "object",
@@ -82,6 +98,7 @@
 		"net_frames": {"$comment": "Counter, stream frames from the reflector", "type": "integer"},
 		"net_streams": {"$comment": "Counter, streams from the reflector", "type": "integer"},
 		"net_packets": {"$comment": "Counter, packets from the reflector", "type": "integer"},
+		"net_frames_missing": {"$comment": "Counter, stream frames the reflector's streams should have had and didn't, by the gaps in the frame numbers. Against net_frames it is the loss on the way from the reflector.", "type": "integer"},
 		"commands_accepted": {"$comment": "Counter, remote commands acted on or answered, over UDP and MQTT", "type": "integer"},
 		"commands_held": {"$comment": "Counter, Reflector commands put on hold for a clear channel. One that is then acted on is counted as accepted as well.", "type": "integer"},
 		"commands_refused": {"$comment": "Counter, remote commands not known, too long, or retained and ignored", "type": "integer"},
@@ -119,7 +136,9 @@
 			"voice": {"type": "boolean"},
 			"aprs": {"type": "boolean"},
 			"gpsd": {"type": "boolean"},
-			"telemetry": {"type": "integer"}
+			"telemetry": {"type": "integer"},
+			"stream_events": {"type": "boolean"},
+			"tls": {"type": "boolean"}
 		},
 		"required": ["timestamp", "schema", "program", "version", "commit", "started", "callsign", "options", "features"]
 	}

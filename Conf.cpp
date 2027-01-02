@@ -101,6 +101,9 @@ m_mqttPassword(),
 m_mqttName("m17-gateway"),
 m_mqttRetainedCommands(false),
 m_mqttTelemetry(60U),
+m_mqttStreamEvents(false),
+m_mqttTLSEnabled(false),
+m_mqttCAFile(),
 m_remoteCommandsEnabled(false),
 m_remoteCommandsPort(6076U),
 m_remoteCommandsAddress(),
@@ -322,6 +325,12 @@ bool CConf::read()
 				m_mqttRetainedCommands = ::atoi(value) == 1;
 			else if (::strcmp(key, "Telemetry") == 0)
 				m_mqttTelemetry = (unsigned int)::atoi(value);
+			else if (::strcmp(key, "StreamEvents") == 0)
+				m_mqttStreamEvents = ::atoi(value) == 1;
+			else if (::strcmp(key, "TLS") == 0)
+				m_mqttTLSEnabled = ::atoi(value) == 1;
+			else if (::strcmp(key, "CAFile") == 0)
+				m_mqttCAFile = value;
 		} else if (section == SECTION::REMOTE_COMMANDS) {
 			if (::strcmp(key, "Enable") == 0)
 				m_remoteCommandsEnabled = ::atoi(value) == 1;
@@ -632,6 +641,21 @@ bool CConf::getMQTTRetainedCommands() const
 unsigned int CConf::getMQTTTelemetry() const
 {
 	return m_mqttTelemetry;
+}
+
+bool CConf::getMQTTStreamEvents() const
+{
+	return m_mqttStreamEvents;
+}
+
+bool CConf::getMQTTTLSEnabled() const
+{
+	return m_mqttTLSEnabled;
+}
+
+std::string CConf::getMQTTCAFile() const
+{
+	return m_mqttCAFile;
 }
 
 std::string CConf::getRemoteCommandsAddress() const

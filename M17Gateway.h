@@ -76,6 +76,7 @@ struct M17Counters {
 	unsigned long long m_netFrames;
 	unsigned long long m_netStreams;
 	unsigned long long m_netPackets;
+	unsigned long long m_netFramesMissing;
 	unsigned long long m_commandsAccepted;
 	unsigned long long m_commandsHeld;
 	unsigned long long m_commandsRefused;
@@ -148,6 +149,8 @@ private:
 	void setHeld(const std::string& command);
 	// The counters and a few gauges, on <Name>/telemetry
 	void writeTelemetry(unsigned int hosts, unsigned int hostsAge);
+	// A stream from the reflector that has ended, on <Name>/event/stream
+	void writeStreamEvent(const std::string& src, unsigned int ms, unsigned int frames, unsigned int missing, bool complete);
 	// Whether the stream frame starts a stream, given the last one's id and whether it is still going
 	static bool startsStream(const unsigned char* frame, uint16_t& id, bool& open);
 	void queueCommand(const unsigned char* command, unsigned int length, bool retained);

@@ -19,6 +19,7 @@ They pin what the gateway does today, so a later change shows which behaviour it
 
 import json
 import os
+import shutil
 import signal
 import socket
 import sys
@@ -770,6 +771,9 @@ class MqttBase(GatewayTest):
     """The gateway with a real mosquitto broker. Needs the mosquitto broker installed; set
     E2E_REQUIRE_MQTT=1 to fail instead of skipping without it."""
 
+    # Whether the broker also takes TLS, on a second port. That needs the openssl command, for its certificate.
+    TLS = False
+
     def setUp(self):
         if os.environ.get("E2E_NO_MQTT"):
             self.skipTest("the gateway was built without MQTT (E2E_NO_MQTT=1)")
@@ -777,8 +781,12 @@ class MqttBase(GatewayTest):
             if os.environ.get("E2E_REQUIRE_MQTT"):
                 self.fail("the mosquitto broker isn't installed")
             self.skipTest("the mosquitto broker isn't installed")
+        if self.TLS and shutil.which("openssl") is None:
+            if os.environ.get("E2E_REQUIRE_MQTT"):
+                self.fail("the openssl command isn't installed")
+            self.skipTest("the openssl command isn't installed")
         super().setUp()
-        self.broker = Broker()
+        self.broker = Broker(tls=self.TLS)
         self.addCleanup(self.broker.close)
         self.client = MqttClient(self.broker.port)
         self.addCleanup(self.client.close)
@@ -1547,6 +1555,163 @@ class MqttTelemetryTest(MqttBase):
         message = again.wait_json("m17gw-e2e/telemetry", "telemetry", timeout=15.0)
         self.assertIsNotNone(message, "no telemetry after the broker restarted")
         self.assertEqual(message["mqtt_connects"], 2)
+
+
+class MqttStreamTest(MqttBase):
+    """The frames missing from the reflector's streams: counted in the telemetry, and with
+    [MQTT] StreamEvents=1 a message on <Name>/event/stream as each stream ends."""
+
+    EVENTS = {"MQTT": {"Telemetry": 1, "StreamEvents": 1}}
+
+    def stream(self, numbers, last=True, stream_id=0x3333, src="G4KLX"):
+        """Frames with these numbers from the reflector, the final one marked as the last unless told otherwise."""
+        for i, fn in enumerate(numbers):
+            self.refl.send(stream_frame(src, "M17-M17 C", fn, last=(last and i == len(numbers) - 1), stream_id=stream_id))
+            time.sleep(0.04)
+
+    def stream_event(self, timeout=5.0, **want):
+        return self.client.wait_json("m17gw-e2e/event/stream", "stream",
+                                     lambda v: all(v.get(k) == x for k, x in want.items()), timeout)
+
+    def test_whole_stream_has_nothing_missing(self):
+        self.mqtt_gateway(extra=self.EVENTS)
+        self.stream(range(10))
+        event = self.stream_event()
+        self.assertIsNotNone(event, "no event for the stream")
+        self.assertEqual((event["frames"], event["frames_missing"], event["complete"]), (10, 0, True))
+        self.assertEqual((event["source"], event["src_callsign"], event["reflector"], event["module"]), ("network", "G4KLX", "M17-M17", "C"))
+        self.assertEqual(event["schema"], 1)
+        self.assertGreaterEqual(event["duration"], 0.3)
+        self.assertLess(event["duration"], 2.0)
+        self.assertEqual(self.telemetry(lambda t: t["net_frames"] == 10)["net_frames_missing"], 0)
+
+    def test_frames_left_out_are_missing(self):
+        self.mqtt_gateway(extra=self.EVENTS)
+        self.stream([0, 1, 2, 5, 6, 8, 9])
+        event = self.stream_event()
+        self.assertIsNotNone(event)
+        self.assertEqual((event["frames"], event["frames_missing"], event["complete"]), (7, 3, True))
+        message = self.telemetry(lambda t: t["net_frames"] == 7)
+        self.assertEqual((message["net_frames_missing"], message["net_streams"]), (3, 1))
+
+    # Counted without the events too, which are off unless asked for
+    def test_no_events_by_default(self):
+        self.mqtt_gateway(extra={"MQTT": {"Telemetry": 1}})
+        self.stream([0, 1, 4, 5])
+        message = self.telemetry(lambda t: t["net_frames"] == 4)
+        self.assertIsNotNone(message)
+        self.assertEqual(message["net_frames_missing"], 2)
+        self.assertIsNone(self.stream_event(timeout=1.5))
+        self.assertIs(self.state("info")["features"]["stream_events"], False)
+
+    # Joined part of the way through: what came before isn't missing
+    def test_stream_joined_late(self):
+        self.mqtt_gateway(extra=self.EVENTS)
+        self.stream(range(50, 56))
+        event = self.stream_event()
+        self.assertIsNotNone(event)
+        self.assertEqual((event["frames"], event["frames_missing"]), (6, 0))
+
+    def test_repeated_frame_is_not_a_gap(self):
+        self.mqtt_gateway(extra=self.EVENTS)
+        self.stream([0, 1, 2, 1, 3, 4])
+        event = self.stream_event()
+        self.assertIsNotNone(event)
+        self.assertEqual((event["frames"], event["frames_missing"]), (6, 0))
+
+    # The last frame lost: the stream ends after a second of silence, and says it wasn't complete
+    def test_stream_without_its_last_frame(self):
+        self.mqtt_gateway(extra=self.EVENTS)
+        self.stream([0, 1, 3], last=False)
+        self.assertIsNone(self.stream_event(timeout=0.5), "ended before the second of silence")
+        event = self.stream_event(timeout=3.0)
+        self.assertIsNotNone(event, "no event for a stream that never ended")
+        self.assertEqual((event["frames"], event["frames_missing"], event["complete"]), (3, 1, False))
+        self.assertLess(event["duration"], 0.5)
+
+    # Or at once when the next stream starts
+    def test_stream_cut_short_by_the_next(self):
+        self.mqtt_gateway(extra=self.EVENTS)
+        self.stream([0, 1, 2], last=False)
+        self.stream([0, 1, 2, 3], stream_id=0x4444, src="W1AW")
+        first = self.stream_event(src_callsign="G4KLX")
+        self.assertIsNotNone(first)
+        self.assertEqual((first["frames"], first["complete"]), (3, False))
+        second = self.stream_event(src_callsign="W1AW")
+        self.assertIsNotNone(second)
+        self.assertEqual((second["frames"], second["frames_missing"], second["complete"]), (4, 0, True))
+
+    def test_not_retained(self):
+        self.mqtt_gateway(extra=self.EVENTS)
+        self.stream(range(3))
+        self.assertIsNotNone(self.stream_event())
+        self.assertIsNone(self.retained("m17gw-e2e/event/stream", timeout=1.0))
+
+
+class MqttTlsTest(MqttBase):
+    """[MQTT] TLS=1: the connection to the broker with TLS, and only to a broker whose certificate checks."""
+
+    TLS = True
+
+    def tls(self, **keys):
+        return {"MQTT": dict({"TLS": 1}, **keys)}
+
+    # The test's own client uses the broker's other port, without TLS: the messages are the same
+    def test_connects_with_the_authority_that_issued_the_certificate(self):
+        gw = self.mqtt_gateway(mqtt_port=self.broker.tls_port, extra=self.tls(CAFile=self.broker.ca))
+        self.assertEqual(self.ask("host"), 'm17:"M17-M17_C"')
+        self.assertEqual(self.retained("m17gw-e2e/availability"), b"online")
+        self.assertIs(self.state("info")["features"]["tls"], True)
+        gw.stop()
+        self.assertNotIn("certificate verify failed", gw.output())
+
+    def test_refuses_a_certificate_from_another_authority(self):
+        gw = self.gateway(startup="M17-M17_C", mqtt_port=self.broker.tls_port, extra=self.tls(CAFile=self.broker.other_ca))
+        self.assertIsNotNone(self.refl.accept())
+        self.assertIsNone(self.retained("m17gw-e2e/availability", timeout=3.0), "connected to a broker it can't check")
+        # And carries on without MQTT
+        self.assertEqual(gw.command("status"), "m17:conn")
+        gw.stop()
+        self.assertIn("certificate verify failed", gw.output())
+        self.assertNotIn("on_connect: Connection Accepted", gw.output())
+
+    # With no CAFile the authorities the system trusts are used, and the test's own isn't one of them
+    def test_refuses_an_unknown_authority_without_a_ca_file(self):
+        gw = self.gateway(startup="M17-M17_C", mqtt_port=self.broker.tls_port, extra=self.tls())
+        self.assertIsNotNone(self.refl.accept())
+        self.assertIsNone(self.retained("m17gw-e2e/availability", timeout=3.0), "connected to a broker it can't check")
+        gw.stop()
+        self.assertNotIn("on_connect: Connection Accepted", gw.output())
+
+    # The failure is said once, not at every attempt, which is every second or so
+    def test_says_why_once(self):
+        gw = self.gateway(mqtt_port=self.broker.tls_port, extra=self.tls(CAFile=self.broker.other_ca))
+        time.sleep(5.0)
+        gw.stop()
+        self.assertEqual(gw.output().count("certificate verify failed"), 1)
+
+    # A CA file that isn't there: no MQTT, rather than MQTT without TLS
+    def test_no_mqtt_when_the_ca_file_is_missing(self):
+        gw = self.gateway(startup="M17-M17_C", mqtt_port=self.broker.port, extra=self.tls(CAFile="/no/such/ca.pem"))
+        self.assertIsNotNone(self.refl.accept())
+        self.assertIsNone(self.retained("m17gw-e2e/availability", timeout=2.0), "connected without TLS")
+        self.assertEqual(gw.command("status"), "m17:conn")
+        gw.stop()
+        self.assertIn("the CA file /no/such/ca.pem can't be read", gw.output())
+        self.assertIn("Unable to start MQTT, continuing without it", gw.output())
+
+    # TLS asked for on a port that doesn't take it: no connection, and not one without TLS
+    def test_no_connection_to_a_port_without_tls(self):
+        gw = self.gateway(startup="M17-M17_C", mqtt_port=self.broker.port, extra=self.tls(CAFile=self.broker.ca))
+        self.assertIsNotNone(self.refl.accept())
+        self.assertIsNone(self.retained("m17gw-e2e/availability", timeout=3.0), "connected without TLS")
+        gw.stop()
+        self.assertNotIn("on_connect: Connection Accepted", gw.output())
+
+    # Without TLS=1 the TLS port is of no use, and the plain one works as ever
+    def test_without_tls_nothing_changes(self):
+        self.mqtt_gateway()
+        self.assertIs(self.state("info")["features"]["tls"], False)
 
 
 class SignalTest(GatewayTest):

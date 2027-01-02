@@ -152,6 +152,19 @@ def free_ports(n):
             s.close()
 
 
+def free_tcp_ports(n):
+    """n TCP ports on 127.0.0.1 that nothing listens on."""
+    sockets = []
+    for _ in range(n):
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.bind(("127.0.0.1", 0))
+        sockets.append(s)
+    ports = [s.getsockname()[1] for s in sockets]
+    for s in sockets:
+        s.close()
+    return ports
+
+
 class Endpoint:
     """A UDP socket on 127.0.0.1 that records what it receives."""
 
@@ -245,19 +258,37 @@ def find_broker():
     return shutil.which("mosquitto") or shutil.which("mosquitto", path="/usr/sbin:/usr/local/sbin")
 
 
-class Broker:
-    """A real mosquitto broker on a free 127.0.0.1 port, taking anonymous clients."""
+def make_certificates(directory):
+    """A certificate authority, a server certificate from it for 127.0.0.1, and a second authority that
+    issued nothing, made with the openssl command. The paths of the CA, the certificate, its key and
+    the other CA."""
+    def openssl(*args):
+        subprocess.run(["openssl", *args], cwd=directory, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    for name in ("ca", "other"):
+        openssl("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", f"{name}.key", "-out", f"{name}.crt",
+                "-subj", f"/CN=m17gw-e2e {name}", "-days", "2")
+    with open(os.path.join(directory, "san.ext"), "w") as f:
+        f.write("subjectAltName=IP:127.0.0.1\n")
+    openssl("req", "-newkey", "rsa:2048", "-nodes", "-keyout", "server.key", "-out", "server.csr", "-subj", "/CN=127.0.0.1")
+    openssl("x509", "-req", "-in", "server.csr", "-CA", "ca.crt", "-CAkey", "ca.key", "-CAcreateserial",
+            "-out", "server.crt", "-days", "2", "-extfile", "san.ext")
+    return tuple(os.path.join(directory, name) for name in ("ca.crt", "server.crt", "server.key", "other.crt"))
 
-    def __init__(self):
+
+class Broker:
+    """A real mosquitto broker on a free 127.0.0.1 port, taking anonymous clients. With tls it has a
+    second port that takes TLS, with a certificate for 127.0.0.1 from the authority in self.ca."""
+
+    def __init__(self, tls=False):
         self.dir = tempfile.mkdtemp(prefix="m17gw-mqtt-")
-        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        s.bind(("127.0.0.1", 0))
-        self.port = s.getsockname()[1]
-        s.close()
+        self.port, self.tls_port = free_tcp_ports(2)
         conf = os.path.join(self.dir, "mosquitto.conf")
         with open(conf, "w") as f:
             # Started as root (in CI's container) it would change to a mosquitto user otherwise
             f.write(f"listener {self.port} 127.0.0.1\nallow_anonymous true\npersistence false\nuser root\n")
+            if tls:
+                self.ca, certificate, key, self.other_ca = make_certificates(self.dir)
+                f.write(f"listener {self.tls_port} 127.0.0.1\ncertfile {certificate}\nkeyfile {key}\n")
         self.conf = conf
         self.log = open(os.path.join(self.dir, "broker.log"), "w")
         self.start()
