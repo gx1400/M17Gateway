@@ -19,6 +19,12 @@
 #if !defined(MQTTPUBLISHER_H)
 #define	MQTTPUBLISHER_H
 
+enum class MQTT_QOS : int {
+	AT_MODE_ONCE  = 0,
+	AT_LEAST_ONCE = 1,
+	EXACTLY_ONCE  = 2
+};
+
 // Built with make MQTT=0 (NO_MQTT) there is no MQTT: the class is only declared, so that the
 // pointer to the connection, which is then always null, still compiles
 #if defined(NO_MQTT)
@@ -29,6 +35,7 @@ class CMQTTConnection {
 public:
 	bool publish(const char*, const char*, bool = false) { return false; }
 	bool publish(const char*, const std::string&, bool = false) { return false; }
+	bool publish(const char*, const std::string&, bool, MQTT_QOS) { return false; }
 	bool publishOffline() { return false; }
 	unsigned int connects() const { return 0U; }
 	void close() {}
@@ -42,12 +49,6 @@ public:
 #include <ctime>
 #include <vector>
 #include <string>
-
-enum class MQTT_QOS : int {
-	AT_MODE_ONCE  = 0,
-	AT_LEAST_ONCE = 1,
-	EXACTLY_ONCE  = 2
-};
 
 // Called, on the MQTT thread, with a message on a subscribed topic. retained is set on one the broker had
 // kept and hands over at subscribing, which is at every connect, and not on one published meanwhile.
