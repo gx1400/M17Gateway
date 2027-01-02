@@ -275,6 +275,76 @@ std::string CM17Gateway::trim(const std::string& callsign)
 	return callsign.substr(0U, callsign.find_last_not_of(' ') + 1U);
 }
 
+std::string CM17Gateway::radioCommand(const std::string& dst, bool prefixed)
+{
+	if (!prefixed)
+		return dst;
+
+	std::string trimmed = trim(dst);
+	if (trimmed.size() == 5U && (trimmed.at(0U) == '/' || trimmed.at(0U) == '#')) {
+		std::string command = trimmed.substr(1U);
+		if (command == "ECHO" || command == "INFO")
+			return command;
+	}
+
+	return dst;
+}
+
+std::string CM17Gateway::infoText() const
+{
+	std::string gateway = trim(m_conf.getCallsign()) + " " + m_conf.getSuffix().substr(0U, 1U);
+
+	// "M17-M17 C", and "URFSIN C" rather than the padded "URFSIN  C"
+	std::string reflector;
+	for (char c : trim(m_reflector)) {
+		if (c != ' ' || reflector.empty() || reflector.back() != ' ')
+			reflector.push_back(c);
+	}
+
+	if (m_status == M17_STATUS::LINKED)
+		return gateway + " is linked to " + reflector;
+
+	if (m_status == M17_STATUS::LINKING)
+		return gateway + " is not linked; trying to link to " + reflector;
+
+	if (!reflector.empty() && m_network->getStatus() == M17NET_STATUS::REJECTED)
+		return gateway + " is not linked; " + reflector + " refused the link";
+
+	return gateway + " is not linked to a reflector";
+}
+
+unsigned int CM17Gateway::createTextPacket(const std::string& dst, const std::string& text, unsigned char* packet) const
+{
+	assert(packet != nullptr);
+
+	unsigned char* p = packet;
+	::memcpy(p, "M17P", 4U);
+	p += 4U;
+
+	// TYPE is all zeros for packet mode, and META is unused
+	::memset(p, 0x00U, M17_LSF_LENGTH_BYTES);
+	CM17Utils::encodeCallsign(dst, p + 0U);
+	CM17Utils::encodeCallsign(linkCallsign(), p + 6U);
+	CM17Utils::addCRC16(p, M17_LSF_LENGTH_BYTES - M17_CRC_LENGTH_BYTES);
+	p += M17_LSF_LENGTH_BYTES;
+
+	// An SMS: the protocol, the text with its terminating zero, then the CRC
+	unsigned int length = (unsigned int)text.size();
+	unsigned int room = M17_PACKET_NETWORK_MAX_LENGTH - (unsigned int)(p - packet) - 2U - M17_CRC_LENGTH_BYTES;
+	if (length > room)
+		length = room;
+
+	unsigned char* payload = p;
+	*p++ = M17_PACKET_PROTOCOL_SMS;
+	::memcpy(p, text.c_str(), length);
+	p += length;
+	*p++ = 0x00U;
+	CM17Utils::addCRC16(payload, (unsigned int)(p - payload));
+	p += M17_CRC_LENGTH_BYTES;
+
+	return (unsigned int)(p - packet);
+}
+
 bool CM17Gateway::isBroadcast(const std::string& dst)
 {
 	std::string trimmed = trim(dst);
@@ -404,7 +474,7 @@ int CM17Gateway::run()
 
 	createGPS();
 
-	CRptNetwork* localNetwork = new CRptNetwork(m_conf.getMyPort(), m_conf.getRptAddress(), m_conf.getRptPort(), m_conf.getDebug());
+	CRptNetwork* localNetwork = new CRptNetwork(m_conf.getMyPort(), m_conf.getRptAddress(), m_conf.getRptPort(), m_conf.getDebug(), m_conf.getMyAddress());
 	ret = localNetwork->open();
 	if (!ret)
 		return 1;
@@ -413,7 +483,8 @@ int CM17Gateway::run()
 
 	CUDPSocket* remoteSocket = nullptr;
 	if (m_conf.getRemoteCommandsEnabled()) {
-		remoteSocket = new CUDPSocket(m_conf.getRemoteCommandsPort());
+		// With no Address, the remote commands are heard on every interface, as before
+		remoteSocket = new CUDPSocket(m_conf.getRemoteCommandsAddress(), m_conf.getRemoteCommandsPort());
 		ret = remoteSocket->open();
 		if (!ret) {
 			delete remoteSocket;
@@ -425,6 +496,7 @@ int CM17Gateway::run()
 	reflectors.load();
 
 	bool triggerVoice = false;
+	bool infoSaysLinking = false;
 	CVoice* voice = nullptr;
 	if (m_conf.getVoiceEnabled()) {
 		voice = new CVoice(m_conf.getVoiceDirectory(), m_conf.getVoiceLanguage(), m_conf.getCallsign());
@@ -439,6 +511,17 @@ int CM17Gateway::run()
 
 	CTimer hangTimer(1000U, m_conf.getNetworkHangTime());
 
+	// Linking again after the reflector disconnects the gateway (DISC), if RelinkAfterDisc is set
+	unsigned int relinkAfterDisc = m_conf.getNetworkRelinkAfterDisc();
+	CTimer discTimer(1000U, relinkAfterDisc);
+	std::string discReflector;
+	// With [Remote Commands] WaitForClear, a remote link change waits until nothing has been
+	// heard, relayed or sent for a second, so it doesn't cut a call off. The latest one wins.
+	bool waitForClear = m_conf.getRemoteCommandsWaitForClear();
+	CTimer activity(1000U, 1U);
+	std::string heldCommand;
+	std::string heldVia;
+
 	// A packet sent to ECHO is returned after a short delay, so the radio has time to return to receive
 	unsigned char* echoPacket = new unsigned char[M17_PACKET_NETWORK_MAX_LENGTH];
 	unsigned int echoPacketLength = 0U;
@@ -452,6 +535,8 @@ int CM17Gateway::run()
 	writeJSONStatus("M17Gateway is starting");
 
 	std::vector<std::string> rfDrop = m_conf.getRFDrop();
+	bool prefixedCommands = m_conf.getPrefixedCommands();
+	bool infoText = m_conf.getInfoText();
 
 	std::string startupReflector = m_conf.getNetworkStartup();
 	bool revert = m_conf.getNetworkRevert();
@@ -477,8 +562,13 @@ int CM17Gateway::run()
 
 				if (voice != nullptr)
 					voice->linkedTo(m_reflector);
+			} else {
+				LogWarning("Not linking at startup: %s has no module (A to Z) in [Network] Startup", startupReflector.c_str());
+				// Or Revert would link to it later, with that module
+				startupReflector.clear();
 			}
 		} else {
+			LogWarning("Not linking at startup: %s isn't in the hosts files", startupReflector.c_str());
 			startupReflector.clear();
 		}
 	}
@@ -577,6 +667,28 @@ int CM17Gateway::run()
 
 	unsigned int n = 0U;
 
+	// With WaitForClear, a Reflector command over UDP or MQTT is held while the channel is busy
+	auto remoteCommand = [&](std::string command, const std::string& via) -> std::string {
+		command.erase(command.find_last_not_of(" \t\r\n") + 1U);
+
+		if (command.compare(0U, 9U, "Reflector") == 0) {
+			bool busy = (activity.isRunning() && !activity.hasExpired()) || m_status == M17_STATUS::ECHO;
+			if (waitForClear && busy) {
+				if (!heldCommand.empty())
+					LogMessage("Remote command \"%s\" replaced by a newer one", heldCommand.c_str());
+				heldCommand = command;
+				heldVia     = via;
+				LogMessage("Remote command \"%s\"%s held until the channel is clear", heldCommand.c_str(), heldVia.c_str());
+				return "";
+			}
+
+			// Acted on now, so it replaces a held one
+			heldCommand.clear();
+		}
+
+		return processCommand(command, via);
+	};
+
 	while (!m_killed) {
 		M17NET_STATUS netStatus = m_network->getStatus();
 
@@ -629,6 +741,14 @@ int CM17Gateway::run()
 					voice->unlinked();
 					voice->start();
 				}
+
+				// The reflector sent DISC: by the specification it may be going down for
+				// maintenance, and the client may link again after a while
+				if (netStatus == M17NET_STATUS::NOTLINKED && relinkAfterDisc > 0U) {
+					LogMessage("Linking to %s again in %u seconds", m_reflector.c_str(), relinkAfterDisc);
+					discReflector = m_reflector;
+					discTimer.start();
+				}
 				break;
 			}
 			break;
@@ -655,6 +775,7 @@ int CM17Gateway::run()
 			// From the reflector to the MMDVM
 			bool ret = m_network->read(buffer);
 			if (ret) {
+				activity.start();
 				CM17LSF lsf;
 				lsf.setNetwork(buffer + 6U);
 
@@ -693,6 +814,7 @@ int CM17Gateway::run()
 			ECHO_STATE est = echo.read(buffer);
 			switch (est) {
 				case ECHO_STATE::DATA:
+					activity.start();
 					if (n > 40U) {
 						CM17LSF lsf;
 						lsf.setNetwork(buffer + 6U);
@@ -734,6 +856,7 @@ int CM17Gateway::run()
 		// From the MMDVM to the reflector or control data
 		bool ret = localNetwork->read(buffer);
 		if (ret) {
+			activity.start();
 			CM17LSF lsf;
 			lsf.setNetwork(buffer + 6U);
 
@@ -749,7 +872,7 @@ int CM17Gateway::run()
 			if (std::find(rfDrop.cbegin(), rfDrop.cend(), dest) != rfDrop.cend()) {
 				// Listed in [General] RFDrop: for this station only,
 				// never sent to the reflector.
-			} else if (dst == "ECHO") {
+			} else if (radioCommand(dst, prefixedCommands) == "ECHO") {
 				if (m_status != M17_STATUS::ECHO) {
 					m_oldStatus = m_status;
 					echo.clear();
@@ -762,7 +885,19 @@ int CM17Gateway::run()
 				uint16_t fn = (buffer[34U] << 8) + (buffer[35U] << 0);
 				if ((fn & 0x8000U) == 0x8000U)
 					echo.end();
-			} else if (dst == "INFO") {
+			} else if (radioCommand(dst, prefixedCommands) == "INFO") {
+				// The prompt made when the link was asked for says "linked to" before the
+				// reflector has answered: say "linking" until it has, and "linked" after
+				if (voice != nullptr) {
+					if (m_status == M17_STATUS::LINKING) {
+						voice->linkingTo(m_reflector);
+						infoSaysLinking = true;
+					} else if (m_status == M17_STATUS::LINKED && infoSaysLinking) {
+						voice->linkedTo(m_reflector);
+						infoSaysLinking = false;
+					}
+				}
+
 				hangTimer.start();
 				triggerVoice = true;
 			} else if (dst == "UNLINK") {
@@ -775,6 +910,12 @@ int CM17Gateway::run()
 
 					if (voice != nullptr)
 						voice->unlinked();
+				}
+
+				// And no linking again to a reflector that disconnected the gateway
+				if (discTimer.isRunning()) {
+					LogMessage("Not linking to %s again, UNLINK sent by %s", discReflector.c_str(), src.c_str());
+					discTimer.stop();
 				}
 
 				triggerVoice = true;
@@ -849,6 +990,7 @@ int CM17Gateway::run()
 		unsigned char packet[M17_PACKET_NETWORK_MAX_LENGTH];
 		unsigned int packetLength = localNetwork->readPacket(packet);
 		if (packetLength > 0U) {
+			activity.start();
 			CM17LSF lsf;
 			lsf.setNetwork(packet + 4U);
 
@@ -856,11 +998,18 @@ int CM17Gateway::run()
 			std::string src = trim(lsf.getSource());
 			std::string dst = trim(lsf.getDest());
 
-			if (dst == "ECHO") {
+			if (radioCommand(dst, prefixedCommands) == "ECHO") {
 				LogMessage("Packet from %s to ECHO, returning it", src.c_str());
 
 				::memcpy(echoPacket, packet, packetLength);
 				echoPacketLength = packetLength;
+				echoPacketTimer.start();
+				hangTimer.start();
+			} else if (infoText && radioCommand(dst, prefixedCommands) == "INFO") {
+				// Answered with the link state in a text message, after the same short delay as the echo
+				std::string text = this->infoText();
+				LogMessage("Packet from %s to INFO, answering \"%s\"", src.c_str(), text.c_str());
+				echoPacketLength = createTextPacket(src, text, echoPacket);
 				echoPacketTimer.start();
 				hangTimer.start();
 			} else if (m_status == M17_STATUS::LINKED && isLegacyReflector()) {
@@ -880,6 +1029,7 @@ int CM17Gateway::run()
 		if (m_status == M17_STATUS::LINKED) {
 			packetLength = m_network->readPacket(packet);
 			if (packetLength > 0U && !isProbeReply(packet, packetLength)) {
+				activity.start();
 				CM17LSF lsf;
 				lsf.setNetwork(packet + 4U);
 
@@ -921,8 +1071,10 @@ int CM17Gateway::run()
 			}
 
 			ret = voice->read(buffer);
-			if (ret)
+			if (ret) {
+				activity.start();
 				localNetwork->write(buffer);
+			}
 		}
 
 		if (remoteSocket != nullptr) {
@@ -930,7 +1082,7 @@ int CM17Gateway::run()
 			unsigned int addrLen;
 			int res = remoteSocket->read(buffer, 99U, addr, addrLen);
 			if (res > 0) {
-				std::string reply = processCommand(std::string((char*)buffer, res), "");
+				std::string reply = remoteCommand(std::string((char*)buffer, res), "");
 				if (!reply.empty())
 					remoteSocket->write((const unsigned char*)reply.c_str(), (unsigned int)reply.length(), addr, addrLen);
 			}
@@ -938,9 +1090,17 @@ int CM17Gateway::run()
 
 		std::string command;
 		while (nextCommand(command)) {
-			std::string reply = processCommand(command, " over MQTT");
+			std::string reply = remoteCommand(command, " over MQTT");
 			if (!reply.empty() && m_mqtt != nullptr)
 				m_mqtt->publish("response", reply);
+		}
+
+		// A held link change, once the channel is clear
+		if (!heldCommand.empty() && !(activity.isRunning() && !activity.hasExpired()) && m_status != M17_STATUS::ECHO) {
+			LogMessage("The channel is clear, acting on remote command \"%s\"%s", heldCommand.c_str(), heldVia.c_str());
+			std::string held = heldCommand;
+			heldCommand.clear();
+			processCommand(held, heldVia);
 		}
 
 		unsigned int ms = stopWatch.elapsed();
@@ -961,6 +1121,27 @@ int CM17Gateway::run()
 		echo.clock(ms);
 
 		hangTimer.clock(ms);
+		discTimer.clock(ms);
+		// While the echo is recording or playing back, the status it returns to isn't known yet: wait for it
+		if (discTimer.isRunning() && discTimer.hasExpired() && m_status != M17_STATUS::ECHO) {
+			discTimer.stop();
+
+			// Not if the link was changed or dropped in the meantime
+			if (m_status == M17_STATUS::NOTLINKED && !m_reflector.empty() && m_reflector == discReflector) {
+				LogMessage("Linking again to %s, which disconnected the gateway", m_reflector.c_str());
+				writeJSONLink("relinking", "");
+				m_status = m_oldStatus = M17_STATUS::LINKING;
+				m_network->link(m_reflector, m_addr, m_addrLen, m_module);
+
+				// "Not linked" was said at the DISC, so say this too, and have INFO say it from now on
+				if (voice != nullptr) {
+					voice->linkedTo(m_reflector);
+					voice->start();
+				}
+			}
+		}
+
+		activity.clock(ms);
 		echoPacketTimer.clock(ms);
 		clockProbe(ms);
 		if (hangTimer.isRunning() && hangTimer.hasExpired()) {

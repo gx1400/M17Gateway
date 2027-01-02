@@ -152,6 +152,45 @@ void CVoice::linkedTo(const std::string& reflector)
 		words.push_back("linkedto");
 	}
 
+	addReflector(words, reflector);
+
+	char text[50U];
+	if (m_language == "de_DE")
+		::sprintf(text, "Verlinkt zu %s", reflector.c_str());
+	else if (m_language == "dk_DK")
+		::sprintf(text, "Linket til %s", reflector.c_str());
+	else if (m_language == "es_ES")
+		::sprintf(text, "Enlazado %s", reflector.c_str());
+	else if (m_language == "fr_FR")
+		::sprintf(text, "Connecte a %s", reflector.c_str());
+	else if (m_language == "it_IT")
+		::sprintf(text, "Connesso a %s", reflector.c_str());
+	else if (m_language == "pl_PL")
+		::sprintf(text, "Polaczony z %s", reflector.c_str());
+	else if (m_language == "se_SE")
+		::sprintf(text, "Lankad till %s", reflector.c_str());
+	else
+		::sprintf(text, "Linked to %s", reflector.c_str());
+
+	createVoice(words, text);
+}
+
+// While a link is being made: the "linking" prompt every language has, then the reflector
+void CVoice::linkingTo(const std::string& reflector)
+{
+	std::vector<std::string> words;
+	words.push_back("linking");
+
+	addReflector(words, reflector);
+
+	char text[50U];
+	::sprintf(text, "Linking to %s", reflector.c_str());
+
+	createVoice(words, text);
+}
+
+void CVoice::addReflector(std::vector<std::string>& words, const std::string& reflector) const
+{
 	std::string::const_iterator it = reflector.cbegin();
 	while (it != reflector.cend()) {
 		if (*it == ' ') {
@@ -184,26 +223,6 @@ void CVoice::linkedTo(const std::string& reflector)
 			break;
 		}
 	}
-
-	char text[50U];
-	if (m_language == "de_DE")
-		::sprintf(text, "Verlinkt zu %s", reflector.c_str());
-	else if (m_language == "dk_DK")
-		::sprintf(text, "Linket til %s", reflector.c_str());
-	else if (m_language == "es_ES")
-		::sprintf(text, "Enlazado %s", reflector.c_str());
-	else if (m_language == "fr_FR")
-		::sprintf(text, "Connecte a %s", reflector.c_str());
-	else if (m_language == "it_IT")
-		::sprintf(text, "Connesso a %s", reflector.c_str());
-	else if (m_language == "pl_PL")
-		::sprintf(text, "Polaczony z %s", reflector.c_str());
-	else if (m_language == "se_SE")
-		::sprintf(text, "Lankad till %s", reflector.c_str());
-	else
-		::sprintf(text, "Linked to %s", reflector.c_str());
-
-	createVoice(words, text);
 }
 
 void CVoice::unlinked()

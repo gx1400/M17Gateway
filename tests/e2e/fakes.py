@@ -80,6 +80,18 @@ def stream_frame(src, dst, fn, last=False, stream_id=0x1234, payload=None, crc=T
     return bytes(frame)
 
 
+def meta_text(frames):
+    """The text sent in the META field of a voice stream's frames. The text comes in up to four
+    13-byte chunks that take turns; the first META byte's low four bits say which chunk it is."""
+    chunks = {}
+    for f in frames:
+        control = f[20] & 0x0F
+        if control:
+            index = (control & -control).bit_length() - 1
+            chunks.setdefault(index, f[21:34])
+    return b"".join(chunks[i] for i in sorted(chunks)).decode("ascii", "replace")
+
+
 def frame_fields(frame):
     return {
         "magic": frame[0:4],
@@ -102,6 +114,16 @@ def packet(src, dst, text):
     data = bytearray(b"\x05" + text.encode() + b"\x00")  # SMS
     data += crc16(data).to_bytes(2, "big")
     return b"M17P" + bytes(lsf) + bytes(data)
+
+
+def packet_text(data):
+    """The sender, destination and SMS text of an M17P packet, with whether both CRCs are right."""
+    lsf = data[4:34]
+    payload = data[34:]
+    body, crc = payload[:-2], payload[-2:]
+    ok = crc16(lsf[:28]) == int.from_bytes(lsf[28:30], "big") and crc16(body) == int.from_bytes(crc, "big")
+    text = body[1:].split(b"\x00")[0].decode("ascii", "replace") if body[:1] == b"\x05" else None
+    return {"dst": decode_callsign(lsf[0:6]), "src": decode_callsign(lsf[6:12]), "text": text, "crc_ok": ok}
 
 
 def free_ports(n):
