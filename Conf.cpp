@@ -110,7 +110,10 @@ m_mqttDiscoveryPrefix("homeassistant"),
 m_remoteCommandsEnabled(false),
 m_remoteCommandsPort(6076U),
 m_remoteCommandsAddress(),
-m_remoteCommandsWaitForClear(false)
+m_remoteCommandsWaitForClear(false),
+m_remoteCommandsText(false),
+m_remoteCommandsTextInterval(30U),
+m_remoteCommandsTextCAN(0U)
 {
 }
 
@@ -349,6 +352,12 @@ bool CConf::read()
 				m_remoteCommandsAddress = value;
 			else if (::strcmp(key, "WaitForClear") == 0)
 				m_remoteCommandsWaitForClear = ::atoi(value) == 1;
+			else if (::strcmp(key, "Text") == 0)
+				m_remoteCommandsText = ::atoi(value) == 1;
+			else if (::strcmp(key, "TextInterval") == 0)
+				m_remoteCommandsTextInterval = (unsigned int)::atoi(value);
+			else if (::strcmp(key, "TextCAN") == 0)
+				m_remoteCommandsTextCAN = (unsigned int)::atoi(value);
 		}
 	}
 
@@ -690,4 +699,20 @@ std::string CConf::getRemoteCommandsAddress() const
 bool CConf::getRemoteCommandsWaitForClear() const
 {
 	return m_remoteCommandsWaitForClear;
+}
+
+bool CConf::getRemoteCommandsText() const
+{
+	return m_remoteCommandsText;
+}
+
+// There is always a limit on how often the gateway can be made to transmit: at least this many seconds
+unsigned int CConf::getRemoteCommandsTextInterval() const
+{
+	return (m_remoteCommandsTextInterval < 5U) ? 5U : m_remoteCommandsTextInterval;
+}
+
+unsigned int CConf::getRemoteCommandsTextCAN() const
+{
+	return (m_remoteCommandsTextCAN > 15U) ? 0U : m_remoteCommandsTextCAN;
 }

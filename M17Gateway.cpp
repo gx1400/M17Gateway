@@ -781,8 +781,86 @@ int CM17Gateway::run()
 	unsigned int n = 0U;
 
 	// With WaitForClear, a Reflector command over UDP or MQTT is held while the channel is busy
+	// [Remote Commands] Text=1: "Text <callsign or ALL> <message>" sends the message to RF as a text
+	// message from the gateway. It makes the gateway transmit, so it is off unless asked for, and kept
+	// on a short lead: printable text only, as long as a remote command can be (about 90 characters),
+	// never over a transmission, whatever WaitForClear says, one waiting at a time, and at most one
+	// every TextInterval seconds. Only to RF, never to the reflector.
+	bool textEnabled = m_conf.getRemoteCommandsText();
+	unsigned char textCAN = (unsigned char)m_conf.getRemoteCommandsTextCAN();
+	unsigned char textPacket[M17_PACKET_NETWORK_MAX_LENGTH];
+	unsigned int textPacketLength = 0U;
+	std::string textWaiting;
+	CTimer textInterval(1000U, m_conf.getRemoteCommandsTextInterval());
+
+	auto sendText = [&]() {
+		LogMessage("Sending text message to RF: %s", textWaiting.c_str());
+		localNetwork->writePacket(textPacket, textPacketLength);
+		textPacketLength = 0U;
+		m_counters.m_textsSent++;
+	};
+
+	// What became of it: accepted, held, or the reason it was refused
+	auto textCommand = [&](const std::string& command, const std::string& via) -> std::string {
+		auto refuse = [&](const char* reason) -> std::string {
+			m_counters.m_commandsRefused++;
+			LogWarning("Remote command Text%s refused: %s", via.c_str(), reason);
+			return reason;
+		};
+
+		// Text <destination> <message>
+		size_t start = command.find_first_not_of(' ', 4U);
+		size_t space = (start == std::string::npos) ? std::string::npos : command.find(' ', start);
+		size_t begin = (space == std::string::npos) ? std::string::npos : command.find_first_not_of(' ', space);
+		if (begin == std::string::npos)
+			return refuse("no_text");
+
+		std::string dst  = command.substr(start, space - start);
+		std::string text = command.substr(begin);
+
+		std::replace(dst.begin(), dst.end(), '_', ' ');
+		std::transform(dst.begin(), dst.end(), dst.begin(), ::toupper);
+		if (dst.length() > M17_CALLSIGN_LENGTH || dst.find_first_not_of(" ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-/.") != std::string::npos)
+			return refuse("invalid_destination");
+
+		for (std::string::const_iterator it = text.begin(); it != text.end(); ++it) {
+			if (*it < ' ' || *it > '~')
+				return refuse("invalid_text");
+		}
+
+		if (textPacketLength > 0U)
+			return refuse("busy");
+
+		if (textInterval.isRunning() && !textInterval.hasExpired())
+			return refuse("rate_limited");
+
+		m_counters.m_commandsAccepted++;
+
+		textWaiting = "to " + dst + ", \"" + text + "\", by remote command" + via;
+		if (dst == "ALL")
+			dst.resize(M17_CALLSIGN_LENGTH, ' ');
+		textPacketLength = createTextPacket(dst, text, textCAN, textPacket);
+		textInterval.start();
+
+		if ((activity.isRunning() && !activity.hasExpired()) || m_status == M17_STATUS::ECHO) {
+			m_counters.m_commandsHeld++;
+			LogMessage("Text message %s held until the channel is clear", textWaiting.c_str());
+			return "held";
+		}
+
+		sendText();
+
+		return "accepted";
+	};
+
 	auto remoteCommand = [&](std::string command, const std::string& via) -> std::string {
 		command.erase(command.find_last_not_of(" \t\r\n") + 1U);
+
+		// Without Text=1 it is an unknown command, as it always was
+		if (textEnabled && (command == "Text" || command.compare(0U, 5U, "Text ") == 0)) {
+			textCommand(command, via);
+			return "";
+		}
 
 		if (command.compare(0U, 9U, "Reflector") == 0) {
 			bool busy = (activity.isRunning() && !activity.hasExpired()) || m_status == M17_STATUS::ECHO;
@@ -901,6 +979,12 @@ int CM17Gateway::run()
 			answer(held ? "held" : "accepted", "", "");
 		} else if (text.compare(0U, 6U, "status") == 0 || text.compare(0U, 4U, "host") == 0) {
 			answer("accepted", "", remoteCommand(text, " over MQTT"));
+		} else if (textEnabled && (text == "Text" || text.compare(0U, 5U, "Text ") == 0)) {
+			std::string result = textCommand(text, " over MQTT");
+			if (result == "accepted" || result == "held")
+				answer(result, "", "");
+			else
+				answer("refused", result, "");
 		} else {
 			refuse("unknown_command");
 		}
@@ -1388,6 +1472,10 @@ int CM17Gateway::run()
 				m_mqtt->publish("response", reply);
 		}
 
+		// A text message that was held, once the channel is clear
+		if (textPacketLength > 0U && !(activity.isRunning() && !activity.hasExpired()) && m_status != M17_STATUS::ECHO)
+			sendText();
+
 		// A held link change, once the channel is clear
 		if (!heldCommand.empty() && !(activity.isRunning() && !activity.hasExpired()) && m_status != M17_STATUS::ECHO) {
 			LogMessage("The channel is clear, acting on remote command \"%s\"%s", heldCommand.c_str(), heldVia.c_str());
@@ -1447,6 +1535,7 @@ int CM17Gateway::run()
 
 		activity.clock(ms);
 		echoPacketTimer.clock(ms);
+		textInterval.clock(ms);
 		clockProbe(ms);
 		if (hangTimer.isRunning() && hangTimer.hasExpired()) {
 			if (revert && !startupReflector.empty() && m_reflector != startupReflector) {
@@ -1765,6 +1854,7 @@ void CM17Gateway::writeStateInfo()
 	features["tls"]               = m_conf.getMQTTTLSEnabled();
 	features["command_topic"]     = commandTopic();
 	features["discovery"]         = m_conf.getMQTTDiscovery();
+	features["text_command"]      = m_conf.getRemoteCommandsText();
 	json["features"] = features;
 
 	publishObject(m_conf.getMQTTName(), "state/info", "info", json, true, MQTT_QOS::AT_LEAST_ONCE);
@@ -1807,6 +1897,7 @@ void CM17Gateway::writeTelemetry(unsigned int hosts, unsigned int hostsAge)
 	json["commands_accepted"] = m_counters.m_commandsAccepted;
 	json["commands_held"]     = m_counters.m_commandsHeld;
 	json["commands_refused"]  = m_counters.m_commandsRefused;
+	json["texts_sent"]        = m_counters.m_textsSent;
 	json["hosts"]             = hosts;
 	json["hosts_age"]         = hostsAge;
 	json["mqtt_connects"]     = m_mqtt->connects();

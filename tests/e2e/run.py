@@ -1715,6 +1715,115 @@ class MqttTlsTest(MqttBase):
         self.assertIs(self.state("info")["features"]["tls"], False)
 
 
+class TextCommandTest(GatewayTest):
+    """[Remote Commands] Text=1: the remote command Text sends a text message to RF from the gateway."""
+
+    ON = {"Remote Commands": {"Text": 1, "TextInterval": 5}}
+
+    def sent(self, gw, timeout=3.0):
+        """The next text message the gateway gives MMDVMHost to transmit: its fields, or None."""
+        data = gw.mmdvm.recv_until(is_packet, timeout=timeout)
+        return None if data is None else packet_text(data)
+
+    # Off unless asked for: Text is an unknown command, as it always was
+    def test_off_by_default(self):
+        gw = self.linked_gateway()
+        gw.command("Text ALL Net at eight", reply=False)
+        self.assertIsNone(self.sent(gw, timeout=1.5), "the gateway transmitted")
+        gw.stop()
+        self.assertIn("Invalid remote command received", gw.output())
+
+    def test_to_everyone(self):
+        gw = self.linked_gateway(extra=self.ON)
+        gw.command("Text ALL Net at eight", reply=False)
+        fields = self.sent(gw)
+        self.assertIsNotNone(fields, "nothing sent to RF")
+        self.assertEqual((fields["dst"], fields["src"], fields["text"], fields["can"]), ("ALL      ", "N1ADJ   H", "Net at eight", 0))
+        self.assertTrue(fields["crc_ok"])
+        gw.stop()
+        self.assertIn('Sending text message to RF: to ALL, "Net at eight", by remote command', gw.output())
+
+    def test_to_a_callsign_on_the_configured_can(self):
+        gw = self.linked_gateway(extra={"Remote Commands": {"Text": 1, "TextCAN": 7}})
+        gw.command("Text nz0p Hello, Derek", reply=False)
+        fields = self.sent(gw)
+        self.assertIsNotNone(fields)
+        self.assertEqual((fields["dst"], fields["text"], fields["can"]), ("NZ0P", "Hello, Derek", 7))
+
+    # It works without a reflector, and nothing of it goes to one
+    def test_only_to_rf(self):
+        gw = self.linked_gateway(extra=self.ON)
+        self.refl.collect(0.3)
+        gw.command("Text ALL Net at eight", reply=False)
+        self.assertIsNotNone(self.sent(gw))
+        self.assertIsNone(self.refl.recv_until(is_user_packet, timeout=1.0), "the text went to the reflector")
+
+    def test_without_a_reflector(self):
+        gw = self.gateway(extra=self.ON)
+        gw.command("Text ALL Net at eight", reply=False)
+        self.assertIsNotNone(self.sent(gw))
+
+    # Never over a transmission, also without WaitForClear
+    def test_waits_for_a_clear_channel(self):
+        gw = self.linked_gateway(extra=self.ON)
+        sender = threading.Thread(target=gw.mmdvm.transmit, args=("N1ADJ", "ALL"), kwargs={"frames": 50})
+        sender.start()
+        time.sleep(0.5)
+        gw.command("Text ALL Net at eight", reply=False)
+        self.assertIsNone(self.sent(gw, timeout=1.0), "sent while a radio was transmitting")
+        sender.join()
+        fields = self.sent(gw, timeout=4.0)
+        self.assertIsNotNone(fields, "not sent once the channel was clear")
+        self.assertEqual(fields["text"], "Net at eight")
+        gw.stop()
+        self.assertIn("held until the channel is clear", gw.output())
+
+    # Only one waits: a second is refused, it doesn't replace the first
+    def test_one_waits_at_a_time(self):
+        gw = self.linked_gateway(extra=self.ON)
+        sender = threading.Thread(target=gw.mmdvm.transmit, args=("N1ADJ", "ALL"), kwargs={"frames": 50})
+        sender.start()
+        time.sleep(0.5)
+        gw.command("Text ALL first", reply=False)
+        gw.command("Text ALL second", reply=False)
+        sender.join()
+        self.assertEqual(self.sent(gw, timeout=4.0)["text"], "first")
+        self.assertIsNone(self.sent(gw, timeout=1.5))
+        gw.stop()
+        self.assertIn("Remote command Text refused: busy", gw.output())
+
+    # At most one every TextInterval seconds
+    def test_rate_limit(self):
+        gw = self.linked_gateway(extra=self.ON)
+        gw.command("Text ALL one", reply=False)
+        self.assertEqual(self.sent(gw)["text"], "one")
+        gw.command("Text ALL two", reply=False)
+        self.assertIsNone(self.sent(gw, timeout=1.5), "a second one within the interval")
+        time.sleep(4.0)
+        gw.command("Text ALL three", reply=False)
+        self.assertEqual(self.sent(gw)["text"], "three")
+        gw.stop()
+        self.assertIn("Remote command Text refused: rate_limited", gw.output())
+
+    def test_what_is_refused(self):
+        gw = self.linked_gateway(extra=self.ON)
+        for command in ("Text", "Text ALL", "Text ALL   ", "Text TOOLONGCALL hi", "Text N1@DJ hi", "Text ALL caf\xe9", "Text ALL a\x07b"):
+            gw.command(command, reply=False)
+        self.assertIsNone(self.sent(gw, timeout=1.5), "the gateway transmitted")
+        gw.stop()
+        output = gw.output()
+        self.assertEqual(output.count("refused: no_text"), 3)
+        self.assertEqual(output.count("refused: invalid_destination"), 2)
+        self.assertEqual(output.count("refused: invalid_text"), 2)
+
+    # As long as a remote command can be, the whole of it
+    def test_longest_text(self):
+        gw = self.linked_gateway(extra=self.ON)
+        text = "x" * (99 - len("Text ALL "))
+        gw.command("Text ALL " + text, reply=False)
+        self.assertEqual(self.sent(gw)["text"], text)
+
+
 class TestKitTest(GatewayTest):
     """The test kit itself."""
 
@@ -1919,6 +2028,41 @@ class MqttRequestTest(MqttBase):
         answers = [json.loads(p)["response"] for t, p, r in watcher.messages]
         self.assertEqual([(a["id"], a["result"], a["reason"]) for a in answers], [("r", "refused", "retained")])
         self.assertIsNone(self.refl2.wait_conn(timeout=1.0), "the retained request was acted on")
+
+    # The Text command, when it is on, is answered like the others
+    def test_text_command(self):
+        gw = self.mqtt_gateway(extra={"MQTT": {"CommandTopic": "request", "Telemetry": 1},
+                                      "Remote Commands": {"Text": 1, "TextInterval": 5}})
+        self.client.messages.clear()
+        self.assertEqual(self.request({"id": 1, "command": "Text ALL Net at eight"})["result"], "accepted")
+        sent = gw.mmdvm.recv_until(is_packet, timeout=3.0)
+        self.assertIsNotNone(sent, "nothing sent to RF")
+        self.assertEqual(packet_text(sent)["text"], "Net at eight")
+        answer = self.request({"id": 2, "command": "Text ALL again"})
+        self.assertEqual((answer["id"], answer["result"], answer["reason"]), (2, "refused", "rate_limited"))
+        answer = self.request({"id": 3, "command": "Text N1@DJ hi"})
+        self.assertEqual((answer["result"], answer["reason"]), ("refused", "invalid_destination"))
+        self.assertIsNotNone(self.telemetry(lambda t: t["texts_sent"] == 1))
+        self.assertIs(self.state("info")["features"]["text_command"], True)
+
+    def test_text_command_held(self):
+        gw = self.mqtt_gateway(extra={"MQTT": {"CommandTopic": "request"}, "Remote Commands": {"Text": 1}})
+        sender = threading.Thread(target=gw.mmdvm.transmit, args=("N1ADJ", "ALL"), kwargs={"frames": 50})
+        sender.start()
+        time.sleep(0.5)
+        self.client.messages.clear()
+        self.assertEqual(self.request({"id": 1, "command": "Text ALL Net at eight"})["result"], "held")
+        self.assertEqual(self.request({"id": 2, "command": "Text ALL another"})["reason"], "busy")
+        sender.join()
+        self.assertIsNotNone(gw.mmdvm.recv_until(is_packet, timeout=4.0))
+
+    # Without Text=1 it is an unknown command here too
+    def test_text_command_off(self):
+        gw = self.mqtt_gateway(extra=self.ON)
+        self.client.messages.clear()
+        answer = self.request({"id": 1, "command": "Text ALL Net at eight"})
+        self.assertEqual((answer["result"], answer["reason"]), ("refused", "unknown_command"))
+        self.assertIsNone(gw.mmdvm.recv_until(is_packet, timeout=1.0))
 
     def test_answers_are_not_retained(self):
         self.mqtt_gateway(extra=self.ON)

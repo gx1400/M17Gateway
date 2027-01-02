@@ -82,7 +82,7 @@
 		"$comment": "Not published by the gateway: what it takes on <Name>/<CommandTopic>, with [MQTT] CommandTopic set. At most 512 bytes.",
 		"type": "object",
 		"id": {"$comment": "The sender's, to match the answer to the request: a string of at most 64 characters, or a whole number", "type": ["string", "integer"]},
-		"command": {"$comment": "A remote command as on <Name>/command: Reflector <name> <module>, Reflector (to unlink), status, host. At most 99 bytes.", "type": "string"},
+		"command": {"$comment": "A remote command as on <Name>/command: Reflector <name> <module>, Reflector (to unlink), status, host, and with [Remote Commands] Text=1, Text <callsign or ALL> <message>. At most 99 bytes.", "type": "string"},
 		"required": ["command"]
 	},
 
@@ -94,9 +94,9 @@
 		"id": {"$comment": "The request's, when it had one that could be read", "type": ["string", "integer"]},
 		"result": {"$comment": "accepted: acted on or answered. held: a Reflector command waiting for a clear channel, state/link shows it and what becomes of it. refused: nothing was done.", "type": "string", "enum": ["accepted", "held", "refused"]},
 		"reason": {
-			"$comment": "For refused. too_long: over 512 bytes, or a command over 99. invalid_json: not a JSON object. invalid_id. retained: a retained message. no_command. unknown_command. unknown_reflector: not in the hosts files. invalid_module: not A to Z.",
+			"$comment": "For refused. too_long: over 512 bytes, or a command over 99. invalid_json: not a JSON object. invalid_id. retained: a retained message. no_command. unknown_command. unknown_reflector: not in the hosts files. invalid_module: not A to Z. For the Text command: no_text, invalid_destination, invalid_text (not printable), busy (one is waiting for a clear channel), rate_limited (too soon after the last).",
 			"type": "string",
-			"enum": ["too_long", "invalid_json", "invalid_id", "retained", "no_command", "unknown_command", "unknown_reflector", "invalid_module"]
+			"enum": ["too_long", "invalid_json", "invalid_id", "retained", "no_command", "unknown_command", "unknown_reflector", "invalid_module", "no_text", "invalid_destination", "invalid_text", "busy", "rate_limited"]
 		},
 		"reply": {"$comment": "For status and host, what <Name>/response would have had", "type": "string"},
 		"required": ["timestamp", "schema", "result"]
@@ -126,6 +126,7 @@
 		"commands_accepted": {"$comment": "Counter, remote commands acted on or answered, over UDP and MQTT", "type": "integer"},
 		"commands_held": {"$comment": "Counter, Reflector commands put on hold for a clear channel. One that is then acted on is counted as accepted as well.", "type": "integer"},
 		"commands_refused": {"$comment": "Counter, remote commands not known, too long, or retained and ignored", "type": "integer"},
+		"texts_sent": {"$comment": "Counter, text messages the gateway transmitted for the Text remote command", "type": "integer"},
 		"hosts": {"$comment": "Gauge, reflectors read from the hosts files", "type": "integer"},
 		"hosts_age": {"$comment": "Gauge, seconds since the hosts files were read", "type": "integer"},
 		"mqtt_connects": {"$comment": "Counter, connects to the broker. More than 1 means the connection was lost and made again.", "type": "integer"},
@@ -164,7 +165,8 @@
 			"stream_events": {"type": "boolean"},
 			"tls": {"type": "boolean"},
 			"command_topic": {"$comment": "Empty when there is none", "type": "string"},
-			"discovery": {"type": "boolean"}
+			"discovery": {"type": "boolean"},
+			"text_command": {"type": "boolean"}
 		},
 		"required": ["timestamp", "schema", "program", "version", "commit", "started", "callsign", "options", "features"]
 	}
