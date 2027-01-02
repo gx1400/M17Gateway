@@ -303,7 +303,8 @@ class MqttClient:
         self.sock = socket.create_connection(("127.0.0.1", port), timeout=2.0)
         self.buffer = b""
         self.messages = []
-        variable = self._string("MQTT") + bytes([4, 0x02]) + (60).to_bytes(2, "big") + self._string(client_id)
+        # No keepalive: the client sends nothing while it waits, and a test may wait more than a minute
+        variable = self._string("MQTT") + bytes([4, 0x02]) + (0).to_bytes(2, "big") + self._string(client_id)
         self._send(0x10, variable)
         kind, body = self._read_packet(2.0)
         if kind != 0x20 or body[1] != 0:

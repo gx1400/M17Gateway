@@ -119,7 +119,7 @@ private:
 
 	// MQTT
 	void writeJSONStatus(const std::string& message);
-	void writeJSONLink(const std::string& action, const std::string& reason);
+	void writeJSONLink(const std::string& action, const std::string& reason, const std::string& cause, const std::string& by = "");
 	// The retained state, on <Name>/state/link and <Name>/state/info
 	void writeStateLink();
 	void writeStateInfo();

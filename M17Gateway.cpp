@@ -606,7 +606,7 @@ int CM17Gateway::run()
 
 				m_status = m_oldStatus = M17_STATUS::LINKING;
 				m_network->link(m_reflector, m_addr, m_addrLen, m_module);
-				writeJSONLink("linking", "startup");
+				writeJSONLink("linking", "startup", "startup");
 
 				if (voice != nullptr)
 					voice->linkedTo(m_reflector);
@@ -623,7 +623,7 @@ int CM17Gateway::run()
 
 	// The link message is retained, so say so when there is no startup reflector rather than leave an old one standing
 	if (m_status == M17_STATUS::NOTLINKED)
-		writeJSONLink("unlinked", "startup");
+		writeJSONLink("unlinked", "startup", "startup");
 
 	if (voice != nullptr)
 		voice->start();
@@ -634,6 +634,9 @@ int CM17Gateway::run()
 		command.erase(command.find_last_not_of(" \t\r\n") + 1U);
 
 		if (command.compare(0U, 9U, "Reflector") == 0) {
+			// For the link event: how the command came
+			const std::string by = via.empty() ? "udp" : "mqtt";
+
 			std::string reflector = CM17Utils::reflectorName((command.length() > 10U) ? command.substr(10U) : "");
 
 			// As for RF: the current reflector again when not linked to it.
@@ -661,7 +664,7 @@ int CM17Gateway::run()
 
 						m_status = m_oldStatus = M17_STATUS::LINKING;
 						m_network->link(m_reflector, m_addr, m_addrLen, m_module);
-						writeJSONLink("linking", "remote");
+						writeJSONLink("linking", "remote", "command", by);
 
 						if (voice != nullptr) {
 							voice->linkedTo(m_reflector);
@@ -676,7 +679,7 @@ int CM17Gateway::run()
 						m_reflector.clear();
 						if (m_status == M17_STATUS::LINKED || m_status == M17_STATUS::LINKING) {
 							m_status = m_oldStatus = M17_STATUS::UNLINKING;
-							writeJSONLink("unlinked", "remote");
+							writeJSONLink("unlinked", "remote", "command", by);
 						}
 
 						if (voice != nullptr) {
@@ -688,7 +691,7 @@ int CM17Gateway::run()
 					m_reflector.clear();
 					if (m_status == M17_STATUS::LINKED || m_status == M17_STATUS::LINKING) {
 						m_status = m_oldStatus = M17_STATUS::UNLINKING;
-						writeJSONLink("unlinked", "remote");
+						writeJSONLink("unlinked", "remote", "command", by);
 
 						if (voice != nullptr) {
 							voice->unlinked();
@@ -758,13 +761,13 @@ int CM17Gateway::run()
 			case M17NET_STATUS::LINKED:
 				m_status = m_oldStatus = M17_STATUS::LINKED;
 				LogMessage("Linked to %s", m_reflector.c_str());
-				writeJSONLink("linking", "established");
+				writeJSONLink("linking", "established", "accepted");
 				startProbe();
 				break;
 			case M17NET_STATUS::REJECTED:
 				m_status = m_oldStatus = M17_STATUS::NOTLINKED;
 				LogMessage("Linking rejected by %s", m_reflector.c_str());
-				writeJSONLink("failed", "rejected");
+				writeJSONLink("failed", "rejected", "nack");
 				if (voice != nullptr) {
 					voice->unlinked();
 					voice->start();
@@ -772,7 +775,7 @@ int CM17Gateway::run()
 				break;
 			default:
 				LogMessage("Linking failed with %s, trying again", m_reflector.c_str());
-				writeJSONLink("failed", "timer");
+				writeJSONLink("failed", "timer", "timeout");
 				m_network->link(m_reflector, m_addr, m_addrLen, m_module);
 				break;
 			}
@@ -785,7 +788,7 @@ int CM17Gateway::run()
 				break;
 			case M17NET_STATUS::FAILED:
 				LogMessage("Relinking to reflector %s", m_reflector.c_str());
-				writeJSONLink("relinking", "");
+				writeJSONLink("relinking", "", "lost");
 				m_network->link(m_reflector, m_addr, m_addrLen, m_module);
 				m_status = M17_STATUS::LINKING;
 				break;
@@ -793,7 +796,7 @@ int CM17Gateway::run()
 				m_status = m_oldStatus = M17_STATUS::NOTLINKED;
 				LogMessage("Link failed with %s", m_reflector.c_str());
 				// Disconnected by the reflector, and not retrying
-				writeJSONLink("failed", "");
+				writeJSONLink("failed", "", "disc");
 				if (voice != nullptr) {
 					voice->unlinked();
 					voice->start();
@@ -963,7 +966,7 @@ int CM17Gateway::run()
 
 					m_status = m_oldStatus = M17_STATUS::UNLINKING;
 					m_network->unlink();
-					writeJSONLink("unlinked", "user");
+					writeJSONLink("unlinked", "user", "rf", trim(src));
 
 					if (voice != nullptr)
 						voice->unlinked();
@@ -1012,7 +1015,7 @@ int CM17Gateway::run()
 
 						m_status = m_oldStatus = M17_STATUS::LINKING;
 						m_network->link(m_reflector, m_addr, m_addrLen, m_module);
-						writeJSONLink("linking", "user");
+						writeJSONLink("linking", "user", "rf", trim(src));
 
 						if (voice != nullptr)
 							voice->linkedTo(m_reflector);
@@ -1021,7 +1024,7 @@ int CM17Gateway::run()
 					} else {
 						if (m_status == M17_STATUS::LINKED || m_status == M17_STATUS::LINKING) {
 							m_status = m_oldStatus = M17_STATUS::UNLINKING;
-							writeJSONLink("unlinked", "user");
+							writeJSONLink("unlinked", "user", "rf", trim(src));
 						}
 
 						if (voice != nullptr)
@@ -1205,7 +1208,7 @@ int CM17Gateway::run()
 			// Not if the link was changed or dropped in the meantime
 			if (m_status == M17_STATUS::NOTLINKED && !m_reflector.empty() && m_reflector == discReflector) {
 				LogMessage("Linking again to %s, which disconnected the gateway", m_reflector.c_str());
-				writeJSONLink("relinking", "");
+				writeJSONLink("relinking", "", "relink_after_disc");
 				m_status = m_oldStatus = M17_STATUS::LINKING;
 				m_network->link(m_reflector, m_addr, m_addrLen, m_module);
 
@@ -1238,7 +1241,7 @@ int CM17Gateway::run()
 
 					m_status = m_oldStatus = M17_STATUS::LINKING;
 					m_network->link(m_reflector, m_addr, m_addrLen, m_module);
-					writeJSONLink("linking", "timer");
+					writeJSONLink("linking", "timer", "inactivity");
 
 					if (voice != nullptr) {
 						voice->linkedTo(startupReflector);
@@ -1251,7 +1254,7 @@ int CM17Gateway::run()
 
 					if (m_status == M17_STATUS::LINKED || m_status == M17_STATUS::LINKING) {
 						m_status = m_oldStatus = M17_STATUS::UNLINKING;
-						writeJSONLink("unlinked", "timer");
+						writeJSONLink("unlinked", "timer", "inactivity");
 					}
 
 					if (voice != nullptr) {
@@ -1268,7 +1271,7 @@ int CM17Gateway::run()
 
 				m_status = m_oldStatus = M17_STATUS::UNLINKING;
 				m_network->unlink();
-				writeJSONLink("unlinked", "timer");
+				writeJSONLink("unlinked", "timer", "inactivity");
 
 				if (voice != nullptr) {
 					voice->unlinked();
@@ -1302,7 +1305,7 @@ int CM17Gateway::run()
 	m_network->close();
 	delete m_network;
 
-	writeJSONLink("unlinked", "shutdown");
+	writeJSONLink("unlinked", "shutdown", "shutdown");
 	writeJSONStatus("M17Gateway is stopping");
 
 	if (m_mqtt != nullptr) {
@@ -1382,7 +1385,9 @@ void CM17Gateway::writeJSONStatus(const std::string& message)
 // As G4KLX's gateway programs' link message, with protocol "m17" and the module in its own field.
 // A completed link is "linking" with the reason "established". Retained, so a dashboard that
 // starts later still sees the current link.
-void CM17Gateway::writeJSONLink(const std::string& action, const std::string& reason)
+// cause and by are for the link event, which says more than the reason G4KLX's message has room for:
+// what made the change, and for a command or a radio, which way it came or who sent it.
+void CM17Gateway::writeJSONLink(const std::string& action, const std::string& reason, const std::string& cause, const std::string& by)
 {
 #if !defined(NO_MQTT)
 	nlohmann::json json;
@@ -1428,6 +1433,27 @@ void CM17Gateway::writeJSONLink(const std::string& action, const std::string& re
 	WriteJSON("link", json, true);
 
 	writeStateLink();
+
+	// <Name>/event/link, not retained: each change as it happens, with what caused it
+	nlohmann::json event;
+
+	event["timestamp"] = json["timestamp"];
+	event["state"]     = state;
+	event["cause"]     = cause;
+
+	if (!by.empty())
+		event["by"] = by;
+
+	// The reflector it is about, also when that is the one just left
+	if (m_reflector.length() == M17_CALLSIGN_LENGTH) {
+		event["reflector"] = trim(m_reflector.substr(0U, M17_CALLSIGN_LENGTH - 1U));
+
+		char module = m_reflector.at(M17_CALLSIGN_LENGTH - 1U);
+		if (module >= 'A' && module <= 'Z')
+			event["module"] = std::string(1U, module);
+	}
+
+	publishObject(m_conf.getMQTTName(), "event/link", "link", event, false, MQTT_QOS::AT_LEAST_ONCE);
 #endif
 }
 
