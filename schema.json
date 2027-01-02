@@ -62,6 +62,35 @@
 		"required": ["timestamp", "schema", "state", "cause"]
 	},
 
+	"telemetry": {
+		"$comment": "Published on <Name>/telemetry as {\"telemetry\": {...}}, not retained, every [MQTT] Telemetry seconds. Apart from the timestamp, numbers only. Counters count from the start of the program and never go back while it runs; uptime going back means it restarted. No callsigns.",
+		"type": "object",
+		"timestamp": {"$ref": "#/$defs/timestamp"},
+		"schema": {"$ref": "#/$defs/schema"},
+		"uptime": {"$comment": "Gauge, seconds the program has run", "type": "integer"},
+		"linked": {"$comment": "Gauge, 1 when linked to a reflector and 0 when not", "type": "integer", "enum": [0, 1]},
+		"link_uptime": {"$comment": "Gauge, seconds since the reflector accepted the link, 0 when not linked", "type": "integer"},
+		"link_attempts": {"$comment": "Counter, times a reflector was asked for a link, whatever the cause", "type": "integer"},
+		"link_accepted": {"$comment": "Counter, links the reflector accepted", "type": "integer"},
+		"link_refused": {"$comment": "Counter, links the reflector refused (NACK)", "type": "integer"},
+		"link_timeouts": {"$comment": "Counter, attempts the reflector didn't answer", "type": "integer"},
+		"link_lost": {"$comment": "Counter, links given up because the reflector went quiet", "type": "integer"},
+		"link_disconnects": {"$comment": "Counter, links the reflector ended (DISC)", "type": "integer"},
+		"rf_frames": {"$comment": "Counter, stream frames from the repeater", "type": "integer"},
+		"rf_streams": {"$comment": "Counter, streams from the repeater", "type": "integer"},
+		"rf_packets": {"$comment": "Counter, packets from the repeater", "type": "integer"},
+		"net_frames": {"$comment": "Counter, stream frames from the reflector", "type": "integer"},
+		"net_streams": {"$comment": "Counter, streams from the reflector", "type": "integer"},
+		"net_packets": {"$comment": "Counter, packets from the reflector", "type": "integer"},
+		"commands_accepted": {"$comment": "Counter, remote commands acted on or answered, over UDP and MQTT", "type": "integer"},
+		"commands_held": {"$comment": "Counter, Reflector commands put on hold for a clear channel. One that is then acted on is counted as accepted as well.", "type": "integer"},
+		"commands_refused": {"$comment": "Counter, remote commands not known, too long, or retained and ignored", "type": "integer"},
+		"hosts": {"$comment": "Gauge, reflectors read from the hosts files", "type": "integer"},
+		"hosts_age": {"$comment": "Gauge, seconds since the hosts files were read", "type": "integer"},
+		"mqtt_connects": {"$comment": "Counter, connects to the broker. More than 1 means the connection was lost and made again.", "type": "integer"},
+		"required": ["timestamp", "schema", "uptime", "linked"]
+	},
+
 	"state/info": {
 		"$comment": "Published on <Name>/state/info as {\"info\": {...}}, retained, at every connect to the broker.",
 		"type": "object",
@@ -89,7 +118,8 @@
 			"info_text": {"type": "boolean"},
 			"voice": {"type": "boolean"},
 			"aprs": {"type": "boolean"},
-			"gpsd": {"type": "boolean"}
+			"gpsd": {"type": "boolean"},
+			"telemetry": {"type": "integer"}
 		},
 		"required": ["timestamp", "schema", "program", "version", "commit", "started", "callsign", "options", "features"]
 	}

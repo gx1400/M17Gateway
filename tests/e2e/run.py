@@ -850,6 +850,11 @@ class MqttBase(GatewayTest):
                                      lambda v: all(v.get(k) == x for k, x in want.items()), timeout)
 
 
+    def telemetry(self, want=lambda t: True, timeout=5.0):
+        """The next telemetry message the predicate accepts."""
+        return self.client.wait_json("m17gw-e2e/telemetry", "telemetry", want, timeout)
+
+
 class MqttTest(MqttBase):
     """<Name>/json, <Name>/log, and the remote commands on <Name>/command answered on <Name>/response."""
 
@@ -1389,7 +1394,7 @@ class MqttEventTest(MqttBase):
     # Slow, two minutes: a reflector that doesn't answer is tried again after a minute, and one that
     # goes quiet is linked to again after a minute
     def test_timeout_and_lost(self):
-        self.gateway(startup="M17-M17_C", mqtt_port=self.broker.port)
+        self.gateway(startup="M17-M17_C", mqtt_port=self.broker.port, extra={"MQTT": {"Telemetry": 1}})
         self.assertIsNotNone(self.refl.wait_conn())
         self.assertEqual(self.ask("status"), "m17:disc")
         self.client.messages.clear()
@@ -1403,6 +1408,145 @@ class MqttEventTest(MqttBase):
         event = self.event(cause="lost", timeout=75.0)
         self.assertIsNotNone(event, "no event for the reflector going quiet")
         self.assertEqual((event["state"], event["reflector"]), ("linking", "M17-M17"))
+        # And both are counted: three attempts, one not answered, one accepted, and that link lost
+        counts = self.telemetry(lambda t: t["link_lost"] == 1)
+        self.assertIsNotNone(counts, "the lost link isn't counted")
+        self.assertEqual((counts["link_attempts"], counts["link_timeouts"], counts["link_accepted"], counts["linked"]), (3, 1, 1, 0))
+
+
+class MqttTelemetryTest(MqttBase):
+    """<Name>/telemetry: counters and gauges every [MQTT] Telemetry seconds. Numbers only, not retained."""
+
+    FAST = {"MQTT": {"Telemetry": 1}}
+
+    def test_arrives_each_interval(self):
+        self.mqtt_gateway(extra=self.FAST)
+        self.client.messages.clear()
+        first = self.telemetry()
+        self.assertIsNotNone(first, "no telemetry")
+        started = time.monotonic()
+        second = self.telemetry()
+        self.assertIsNotNone(second, "no second telemetry")
+        self.assertLess(time.monotonic() - started, 2.0)
+        self.assertEqual(first["schema"], 1)
+        self.assertRegex(first["timestamp"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$")
+
+    # Nothing but numbers, so nothing that names a station
+    def test_numbers_only(self):
+        self.mqtt_gateway(extra=self.FAST)
+        message = self.telemetry()
+        del message["timestamp"]
+        self.assertGreater(len(message), 15)
+        for key, value in message.items():
+            self.assertIs(type(value), int, key)
+            self.assertGreaterEqual(value, 0, key)
+
+    def test_not_retained(self):
+        self.mqtt_gateway(extra=self.FAST)
+        self.assertIsNotNone(self.telemetry())
+        self.assertIsNone(self.retained("m17gw-e2e/telemetry", timeout=1.0))
+
+    def test_off_with_0(self):
+        self.mqtt_gateway(extra={"MQTT": {"Telemetry": 0}})
+        self.assertIsNone(self.telemetry(timeout=2.5))
+
+    # Every minute unless told otherwise, so none in the first seconds
+    def test_not_every_second_by_default(self):
+        self.mqtt_gateway()
+        self.assertIsNone(self.telemetry(timeout=2.5))
+        self.assertEqual(self.state("info")["features"]["telemetry"], 60)
+
+    def test_gauges_when_linked(self):
+        self.mqtt_gateway(extra=self.FAST)
+        message = self.telemetry(lambda t: t["link_uptime"] >= 1)
+        self.assertIsNotNone(message, "the time linked doesn't count up")
+        self.assertEqual((message["linked"], message["hosts"], message["mqtt_connects"]), (1, 2, 1))
+        self.assertGreaterEqual(message["uptime"], 1)
+        self.assertLessEqual(message["link_uptime"], message["uptime"])
+        self.assertLess(message["hosts_age"], 30)
+        self.assertEqual((message["link_attempts"], message["link_accepted"]), (1, 1))
+
+    def test_gauges_when_not_linked(self):
+        self.mqtt_gateway(linked=False, extra=self.FAST)
+        message = self.telemetry()
+        self.assertEqual((message["linked"], message["link_uptime"], message["link_attempts"]), (0, 0, 0))
+
+    def test_traffic_is_counted(self):
+        gw = self.mqtt_gateway(extra=self.FAST)
+        gw.mmdvm.transmit("N1ADJ", "ALL", frames=5)
+        gw.mmdvm.transmit("N1ADJ", "ALL", frames=3, stream_id=0x2222)
+        for fn in range(4):
+            self.refl.send(stream_frame("G4KLX", "M17-M17 C", fn, last=(fn == 3), stream_id=0x3333))
+            time.sleep(0.04)
+        gw.mmdvm.send_packet(packet("N1ADJ", "NZ0P", "hi"))
+        self.refl.send(packet("G4KLX", "N1ADJ", "hi"))
+        self.refl.send(packet("G4KLX", "N1ADJ", "again"))
+        message = self.telemetry(lambda t: t["net_packets"] == 2 and t["rf_packets"] == 1)
+        self.assertIsNotNone(message, "the packets aren't counted")
+        self.assertEqual((message["rf_frames"], message["rf_streams"]), (8, 2))
+        self.assertEqual((message["net_frames"], message["net_streams"]), (4, 1))
+
+    # A stream whose last frame is lost ends where the next one starts
+    def test_stream_without_its_last_frame(self):
+        gw = self.mqtt_gateway(extra=self.FAST)
+        for fn in range(3):
+            self.refl.send(stream_frame("G4KLX", "M17-M17 C", fn, stream_id=0x3333))
+        for fn in range(3):
+            self.refl.send(stream_frame("G4KLX", "M17-M17 C", fn, last=(fn == 2), stream_id=0x4444))
+        message = self.telemetry(lambda t: t["net_frames"] == 6)
+        self.assertIsNotNone(message)
+        self.assertEqual(message["net_streams"], 2)
+
+    def test_commands_are_counted(self):
+        gw = self.mqtt_gateway(extra=self.FAST)
+        base = self.telemetry()["commands_accepted"]  # the status commands asked while starting
+        self.assertEqual(gw.command("status"), "m17:conn")
+        self.assertEqual(self.ask("host", clear=False), 'm17:"M17-M17_C"')
+        gw.command("Reflector M17-TWO A", reply=False)
+        self.assertIsNotNone(self.refl2.accept())
+        gw.command("bogus", reply=False)
+        self.client.publish("m17gw-e2e/command", "X" * 100)
+        message = self.telemetry(lambda t: t["commands_refused"] == 2)
+        self.assertIsNotNone(message, "the refused commands aren't counted")
+        self.assertEqual(message["commands_accepted"] - base, 3)
+        self.assertEqual(message["commands_held"], 0)
+        self.assertEqual((message["link_attempts"], message["link_accepted"]), (2, 2))
+
+    def test_retained_command_is_counted_as_refused(self):
+        self.client.publish("m17gw-e2e/command", "Reflector M17-TWO A", retain=True)
+        self.mqtt_gateway(extra=self.FAST)
+        self.assertIsNotNone(self.telemetry(lambda t: t["commands_refused"] == 1))
+
+    def test_held_command_is_counted(self):
+        gw = self.mqtt_gateway(extra={"MQTT": {"Telemetry": 1}, "Remote Commands": {"WaitForClear": 1}})
+        sender = threading.Thread(target=gw.mmdvm.transmit, args=("N1ADJ", "ALL"), kwargs={"frames": 50})
+        sender.start()
+        time.sleep(0.5)
+        self.client.publish("m17gw-e2e/command", "Reflector M17-TWO A")
+        self.assertIsNotNone(self.telemetry(lambda t: t["commands_held"] == 1), "the held command isn't counted")
+        sender.join()
+        self.assertIsNotNone(self.refl2.accept(timeout=4.0))
+
+    def test_refused_and_disconnected_links_are_counted(self):
+        gw = self.mqtt_gateway(extra=self.FAST)
+        self.refl.send(b"DISC")
+        self.assertIsNotNone(self.telemetry(lambda t: t["link_disconnects"] == 1 and t["linked"] == 0))
+        gw.command("Reflector M17-TWO A", reply=False)
+        self.assertIsNotNone(self.refl2.wait_conn())
+        self.refl2.send(b"NACK")
+        message = self.telemetry(lambda t: t["link_refused"] == 1)
+        self.assertIsNotNone(message, "the refused link isn't counted")
+        self.assertEqual((message["link_attempts"], message["link_accepted"], message["linked"]), (2, 1, 0))
+
+    def test_connects_are_counted(self):
+        self.mqtt_gateway(extra=self.FAST)
+        self.broker.restart()
+        again = MqttClient(self.broker.port, "m17gw-e2e-again")
+        self.addCleanup(again.close)
+        again.subscribe("m17gw-e2e/telemetry")
+        message = again.wait_json("m17gw-e2e/telemetry", "telemetry", timeout=15.0)
+        self.assertIsNotNone(message, "no telemetry after the broker restarted")
+        self.assertEqual(message["mqtt_connects"], 2)
 
 
 class SignalTest(GatewayTest):

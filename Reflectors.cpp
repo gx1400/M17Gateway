@@ -31,7 +31,8 @@ CReflectors::CReflectors(const std::string& hostsFile1, const std::string& hosts
 m_hostsFile1(hostsFile1),
 m_hostsFile2(hostsFile2),
 m_reflectors(),
-m_timer(1000U, reloadTime * 60U)
+m_timer(1000U, reloadTime * 60U),
+m_loaded(0)
 {
 	if (reloadTime > 0U)
 		m_timer.start();
@@ -127,6 +128,8 @@ bool CReflectors::load()
 		::fclose(fp);
 	}
 
+	::time(&m_loaded);
+
 	size_t size = m_reflectors.size();
 	LogInfo("Loaded %u M17 reflectors", size);
 
@@ -147,6 +150,22 @@ CM17Reflector* CReflectors::find(const std::string& name)
 	}
 
 	return nullptr;
+}
+
+unsigned int CReflectors::count() const
+{
+	return (unsigned int)m_reflectors.size();
+}
+
+unsigned int CReflectors::age() const
+{
+	if (m_loaded == 0)
+		return 0U;
+
+	time_t now;
+	::time(&now);
+
+	return (now > m_loaded) ? (unsigned int)(now - m_loaded) : 0U;
 }
 
 void CReflectors::clock(unsigned int ms)
