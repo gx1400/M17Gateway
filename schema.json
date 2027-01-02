@@ -1,5 +1,5 @@
 {
-	"$comment": "Published on <Name>/json. The status and link objects follow G4KLX's gateway programs (YSFGateway, P25Gateway, NXDNGateway). M17 adds the module field and the rejected and shutdown reasons. A completed link is action linking with reason established. The link object is retained.",
+	"$comment": "Published on <Name>/json. The status and link objects follow G4KLX's gateway programs (YSFGateway, P25Gateway, NXDNGateway). M17 adds the module field and the rejected and shutdown reasons. A completed link is action linking with reason established. The link object is retained. Not JSON: <Name>/availability carries the text online or offline, retained, and offline is also the connection's last will.",
 
 	"$defs": {
 		"timestamp": {"type": "string"},

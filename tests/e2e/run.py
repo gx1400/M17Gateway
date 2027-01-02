@@ -766,9 +766,8 @@ class NoMqttTest(GatewayTest):
         self.assertNotIn("connecting to MQTT", gw.output())
 
 
-class MqttTest(GatewayTest):
-    """The gateway with a real mosquitto broker: <Name>/json, <Name>/log, and the remote commands
-    on <Name>/command answered on <Name>/response. Needs the mosquitto broker installed; set
+class MqttBase(GatewayTest):
+    """The gateway with a real mosquitto broker. Needs the mosquitto broker installed; set
     E2E_REQUIRE_MQTT=1 to fail instead of skipping without it."""
 
     def setUp(self):
@@ -819,6 +818,20 @@ class MqttTest(GatewayTest):
         """The next link message with these values."""
         return self.client.wait_json("m17gw-e2e/json", "link",
                                      lambda v: all(v.get(k) == x for k, x in want.items()))
+
+    def retained(self, topic, timeout=3.0):
+        """What a client that connects now is sent for the topic: its retained payload, or None."""
+        late = MqttClient(self.broker.port, "m17gw-e2e-late")
+        try:
+            late.subscribe(topic)
+            message = late.wait_for(lambda t, p, r: t == topic and r, timeout)
+        finally:
+            late.close()
+        return None if message is None else message[1]
+
+
+class MqttTest(MqttBase):
+    """<Name>/json, <Name>/log, and the remote commands on <Name>/command answered on <Name>/response."""
 
     # [MQTT] Enable=0 turns MQTT off although the section is there
     def test_enable_0_turns_mqtt_off(self):
@@ -1029,6 +1042,49 @@ class MqttTest(GatewayTest):
         self.client.publish("m17gw-e2e/command", "Reflector M17-TWO A")
         self.assertIsNotNone(self.refl2.accept(timeout=1.0), "not acted on at once")
         sender.join()
+
+
+class MqttAvailabilityTest(MqttBase):
+    """<Name>/availability: online while the gateway is connected to the broker, offline when it isn't."""
+
+    def test_online_is_retained(self):
+        self.mqtt_gateway(linked=False)
+        self.assertEqual(self.retained("m17gw-e2e/availability"), b"online")
+
+    def test_offline_when_stopped(self):
+        gw = self.mqtt_gateway()
+        gw.stop()
+        self.assertEqual(self.retained("m17gw-e2e/availability"), b"offline")
+
+    # Killed, the gateway can't say anything: the broker does, with the last will
+    def test_offline_when_killed(self):
+        gw = self.mqtt_gateway()
+        self.assertEqual(self.retained("m17gw-e2e/availability"), b"online")
+        self.client.messages.clear()
+        gw.stop(sig=signal.SIGKILL)
+        message = self.client.wait_for(lambda t, p, r: t == "m17gw-e2e/availability")
+        self.assertIsNotNone(message, "the broker didn't publish the last will")
+        self.assertEqual(message[1], b"offline")
+        self.assertEqual(self.retained("m17gw-e2e/availability"), b"offline")
+
+    # A broker that restarts has forgotten everything retained, the gateway says online again
+    def test_online_again_after_a_broker_restart(self):
+        self.mqtt_gateway()
+        self.broker.restart()
+        self.assertIsNone(self.retained("m17gw-e2e/availability", timeout=0.3), "the broker kept the message")
+        deadline = time.monotonic() + 15.0
+        payload = None
+        while payload is None and time.monotonic() < deadline:
+            payload = self.retained("m17gw-e2e/availability", timeout=1.0)
+        self.assertEqual(payload, b"online")
+
+    # The gateway stops before it has started properly, here with a repeater address that doesn't
+    # resolve: it must not be left online. (It says offline if it had reached the broker by then.)
+    def test_not_online_when_startup_fails(self):
+        gw = self.gateway(mqtt_port=self.broker.port, extra={"General": {"RptAddress": "no-such-host.invalid"}})
+        gw.proc.wait(20.0)
+        reached = "on_connect: Connection Accepted" in gw.output()
+        self.assertEqual(self.retained("m17gw-e2e/availability", timeout=1.0), b"offline" if reached else None)
 
 
 class SignalTest(GatewayTest):

@@ -29,6 +29,7 @@ class CMQTTConnection {
 public:
 	bool publish(const char*, const char*, bool = false) { return false; }
 	bool publish(const char*, const std::string&, bool = false) { return false; }
+	bool publishOffline() { return false; }
 	void close() {}
 };
 
@@ -55,6 +56,16 @@ public:
 	bool publish(const char* topic, const char* text, bool retain = false);
 	bool publish(const char* topic, const std::string& text, bool retain = false);
 	bool publish(const char* topic, const unsigned char* data, unsigned int len, bool retain = false);
+	// The same at a quality of service of its own, instead of the connection's
+	bool publish(const char* topic, const std::string& text, bool retain, MQTT_QOS qos);
+	bool publish(const char* topic, const unsigned char* data, unsigned int len, bool retain, MQTT_QOS qos);
+
+	// Before open(). At every connect to the broker, online is published on the topic, retained. If the
+	// connection is then lost without close(), as when the program dies, the broker publishes offline
+	// there itself (the last will). So the topic says whether anything else retained can be believed.
+	void setAvailability(const std::string& topic, const std::string& online, const std::string& offline);
+	// Publishes offline, for an orderly stop, when the broker doesn't. close() does it if it wasn't done.
+	bool publishOffline();
 
 	void close();
 
@@ -70,6 +81,10 @@ private:
 	MQTT_QOS       m_qos;
 	mosquitto*     m_mosq;
 	bool           m_connected;
+	std::string    m_availTopic;
+	std::string    m_online;
+	std::string    m_offline;
+	bool           m_saidOffline;
 
 	static void onConnect(mosquitto* mosq, void* obj, int rc);
 	static void onSubscribe(mosquitto* mosq, void* obj, int mid, int qosCount, const int* grantedQOS);
