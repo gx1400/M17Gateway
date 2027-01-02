@@ -819,7 +819,8 @@ int CM17Gateway::run()
 		if (remoteSocket != nullptr) {
 			sockaddr_storage addr;
 			unsigned int addrLen;
-			int res = remoteSocket->read(buffer, 200U, addr, addrLen);
+			// One byte less than the buffer, for the terminating zero
+			int res = remoteSocket->read(buffer, sizeof(buffer) - 1U, addr, addrLen);
 			if (res > 0) {
 				buffer[res] = '\0';
 				if (::memcmp(buffer + 0U, "Reflector", 9U) == 0) {

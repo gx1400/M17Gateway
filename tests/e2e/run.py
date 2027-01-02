@@ -258,6 +258,15 @@ class RemoteCommandTest(GatewayTest):
         self.assertIsNone(gw.command("bogus", timeout=0.5))
         self.assertIsNone(gw.proc.poll())
 
+    # A datagram longer than the command buffer is cut short, not written past its end
+    def test_long_datagram_is_safe(self):
+        gw = self.linked_gateway()
+        for size in (99, 100, 101, 200, 250, 1400):
+            gw.command("X" * size, reply=False)
+        time.sleep(0.3)
+        self.assertIsNone(gw.proc.poll(), "the gateway exited")
+        self.assertEqual(gw.command("status"), "m17:conn")
+
     def test_remote_commands_off(self):
         gw = self.gateway(remote=False)
         self.assertIsNone(gw.command("status", timeout=0.5))
