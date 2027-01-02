@@ -17,6 +17,7 @@ They pin what the gateway does today, so a later change shows which behaviour it
     python3 tests/e2e/run.py ./M17Gateway [unittest arguments, e.g. -k echo]
 """
 
+import json
 import os
 import signal
 import socket
@@ -27,8 +28,8 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from fakes import (FakeReflector, Gateway, decode_callsign, encode_callsign, frame_fields,  # noqa: E402
-                   meta_text, packet, packet_text, stream_frame)
+from fakes import (Broker, Endpoint, FakeReflector, Gateway, MqttClient, decode_callsign, encode_callsign,  # noqa: E402
+                   find_broker, frame_fields, meta_text, packet, packet_text, stream_frame)
 
 BINARY = None
 SOURCE_DIR = None
@@ -588,6 +589,18 @@ class InfoTextTest(GatewayTest):
         self.assertIsNotNone(reply, "no reply to #INFO")
         self.assertEqual(packet_text(reply)["text"], "N1ADJ H is linked to M17-M17 C")
 
+    # The reply is on the channel access number the question came on, or a radio set to it may not show it
+    def test_reply_uses_the_senders_channel_access_number(self):
+        gw = self.linked_gateway(extra={"General": {"InfoText": 1}})
+        for can in (0, 5, 15):
+            gw.mmdvm.send_packet(packet("NZ0P", "INFO", "?", can=can))
+            reply = gw.mmdvm.recv_until(is_packet, timeout=3.0)
+            self.assertIsNotNone(reply, f"no reply to INFO on channel access number {can}")
+            fields = packet_text(reply)
+            self.assertTrue(fields["crc_ok"])
+            self.assertEqual(fields["can"], can)
+            self.assertEqual(fields["text"], "N1ADJ H is linked to M17-M17 C")
+
     # Unchanged by default: a packet to INFO goes to the reflector
     def test_off_by_default(self):
         gw = self.linked_gateway()
@@ -713,6 +726,309 @@ class RevertTest(GatewayTest):
         gw.command("Reflector M17-TWO A", reply=False)
         self.assertIsNotNone(self.refl2.accept())
         self.assertIsNone(self.refl.wait_conn(timeout=4.0))
+
+
+# A position for the APRS tests: without one nothing is sent
+APRS_INFO = {"Latitude": 39.1, "Longitude": -94.6, "Height": 10}
+
+
+class AprsTest(GatewayTest):
+    # Without MQTT the position report goes to [APRS] Address and Port over UDP, a minute after starting
+    def test_aprs_goes_over_udp_without_mqtt(self):
+        aprs = Endpoint()
+        self.addCleanup(aprs.close)
+        gw = self.gateway(extra={"APRS": {"Enable": 1, "Address": "127.0.0.1", "Port": aprs.port}, "Info": APRS_INFO})
+        report = aprs.recv(timeout=75.0)
+        self.assertIsNotNone(report, "no APRS report over UDP")
+        self.assertIn(b"N1ADJ", report)
+        gw.stop()
+        self.assertIn("Opened connection to the APRS Gateway", gw.output())
+        self.assertNotIn("connecting to MQTT", gw.output())
+
+
+class NoMqttTest(GatewayTest):
+    # A configuration with no [MQTT] section, like every one from before MQTT, doesn't use MQTT
+    def test_no_mqtt_without_the_section(self):
+        gw = self.linked_gateway()
+        self.assertEqual(gw.command("status"), "m17:conn")
+        gw.stop()
+        self.assertNotIn("connecting to MQTT", gw.output())
+
+    # A gateway built with make MQTT=0 runs with [MQTT] on, and says why there is no MQTT.
+    # Run with E2E_NO_MQTT=1 against such a build.
+    def test_a_build_without_mqtt_says_so(self):
+        if not os.environ.get("E2E_NO_MQTT"):
+            self.skipTest("for a gateway built with make MQTT=0 (E2E_NO_MQTT=1)")
+        gw = self.linked_gateway(mqtt_port=1883)
+        self.assertEqual(gw.command("status"), "m17:conn")
+        gw.stop()
+        self.assertIn("built without MQTT", gw.output())
+        self.assertNotIn("connecting to MQTT", gw.output())
+
+
+class MqttTest(GatewayTest):
+    """The gateway with a real mosquitto broker: <Name>/json, <Name>/log, and the remote commands
+    on <Name>/command answered on <Name>/response. Needs the mosquitto broker installed; set
+    E2E_REQUIRE_MQTT=1 to fail instead of skipping without it."""
+
+    def setUp(self):
+        if os.environ.get("E2E_NO_MQTT"):
+            self.skipTest("the gateway was built without MQTT (E2E_NO_MQTT=1)")
+        if find_broker() is None:
+            if os.environ.get("E2E_REQUIRE_MQTT"):
+                self.fail("the mosquitto broker isn't installed")
+            self.skipTest("the mosquitto broker isn't installed")
+        super().setUp()
+        self.broker = Broker()
+        self.addCleanup(self.broker.close)
+        self.client = MqttClient(self.broker.port)
+        self.addCleanup(self.client.close)
+        self.client.subscribe("m17gw-e2e/#")
+
+    def mqtt_gateway(self, linked=True, **kw):
+        """A gateway on the test's broker, linked to M17-M17 C unless told otherwise. The reflector
+        answers only once the gateway answers commands over MQTT, so nothing about the link is
+        published before the gateway has connected to the broker."""
+        kw.setdefault("mqtt_port", self.broker.port)
+        if not linked:
+            gw = self.gateway(**kw)
+            self.assertEqual(self.ask("status"), "m17:disc")
+            return gw
+        gw = self.gateway(startup="M17-M17_C", **kw)
+        self.assertIsNotNone(self.refl.wait_conn(), "no CONN at startup")
+        self.assertEqual(self.ask("status"), "m17:disc")
+        self.refl.send(b"ACKN")
+        self.assertIsNotNone(self.refl.answer_probe(), "no PARROT probe after linking")
+        self.assertIsNotNone(self.link(action="linking", reason="established"), "no link message on <Name>/json")
+        return gw
+
+    def ask(self, command, timeout=5.0, clear=True):
+        """A remote command over MQTT; its answer, or None. Asked again until answered, as the
+        gateway may not have subscribed yet."""
+        if clear:
+            self.client.messages.clear()
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            self.client.publish("m17gw-e2e/command", command)
+            answer = self.client.wait_for(lambda t, p, r: t == "m17gw-e2e/response", timeout=1.0)
+            if answer is not None:
+                return answer[1].decode()
+        return None
+
+    def link(self, **want):
+        """The next link message with these values."""
+        return self.client.wait_json("m17gw-e2e/json", "link",
+                                     lambda v: all(v.get(k) == x for k, x in want.items()))
+
+    # [MQTT] Enable=0 turns MQTT off although the section is there
+    def test_enable_0_turns_mqtt_off(self):
+        gw = self.gateway(startup="M17-M17_C", mqtt_port=self.broker.port, extra={"MQTT": {"Enable": 0}})
+        self.assertIsNotNone(self.refl.accept())
+        self.client.publish("m17gw-e2e/command", "status")
+        self.client.pump(1.5)
+        self.assertEqual([m for m in self.client.messages if m[0] != "m17gw-e2e/command"], [])
+        self.assertEqual(gw.command("status"), "m17:conn")
+        gw.stop()
+        self.assertNotIn("connecting to MQTT", gw.output())
+
+    # Enable=1 says the same as the section alone
+    def test_enable_1_is_on(self):
+        self.mqtt_gateway(extra={"MQTT": {"Enable": 1}})
+        self.assertEqual(self.ask("host"), 'm17:"M17-M17_C"')
+
+    # With MQTT the position report goes to the APRS Gateway's topic, and nothing to the UDP port
+    def test_aprs_goes_over_mqtt_with_mqtt(self):
+        aprs = Endpoint()
+        self.addCleanup(aprs.close)
+        self.client.subscribe("aprs-gateway/aprs")
+        gw = self.gateway(mqtt_port=self.broker.port,
+                          extra={"APRS": {"Enable": 1, "Address": "127.0.0.1", "Port": aprs.port}, "Info": APRS_INFO})
+        report = self.client.wait_for(lambda t, p, r: t == "aprs-gateway/aprs", timeout=75.0)
+        self.assertIsNotNone(report, "no APRS report over MQTT")
+        self.assertIn(b"N1ADJ", report[1])
+        self.assertIsNone(aprs.recv(timeout=0.5), "an APRS report went over UDP as well")
+        gw.stop()
+        self.assertIn("APRS is sent to the APRS Gateway over MQTT", gw.output())
+
+    def test_link_message_when_linked(self):
+        self.gateway(startup="M17-M17_C", mqtt_port=self.broker.port)
+        self.assertIsNotNone(self.refl.wait_conn())
+        self.assertEqual(self.ask("status"), "m17:disc")
+        self.refl.send(b"ACKN")
+        link = self.link(action="linking", reason="established")
+        self.assertIsNotNone(link, "no link message for the link made at startup")
+        self.assertEqual(link["reflector"], "M17-M17")
+        self.assertEqual(link["module"], "C")
+        self.assertEqual(link["protocol"], "m17")
+        self.assertIn("timestamp", link)
+
+    def test_link_message_is_retained(self):
+        self.mqtt_gateway()
+        late = MqttClient(self.broker.port, "m17gw-e2e-late")
+        self.addCleanup(late.close)
+        late.subscribe("m17gw-e2e/json")
+        message = late.wait_for(lambda t, p, r: t == "m17gw-e2e/json")
+        self.assertIsNotNone(message, "a late subscriber got no link message")
+        self.assertTrue(message[2], "not marked as retained")
+        link = json.loads(message[1])["link"]
+        self.assertEqual((link["action"], link["reason"], link["reflector"]), ("linking", "established", "M17-M17"))
+
+    def test_status_and_host(self):
+        self.mqtt_gateway()
+        self.assertEqual(self.ask("status"), "m17:conn")
+        self.assertEqual(self.ask("host"), 'm17:"M17-M17_C"')
+
+    def test_status_and_host_without_a_reflector(self):
+        self.mqtt_gateway(linked=False)
+        self.assertEqual(self.ask("status"), "m17:disc")
+        self.assertEqual(self.ask("host"), 'm17:"NONE"')
+
+    def test_reflector_command_links_and_says_so(self):
+        gw = self.mqtt_gateway()
+        self.client.messages.clear()
+        self.client.publish("m17gw-e2e/command", "Reflector M17-TWO A")
+        self.assertIsNotNone(self.refl.recv_until(lambda d: d[:4] == b"DISC"), "no DISC to the old reflector")
+        conn = self.refl2.accept()
+        self.assertIsNotNone(conn, "no CONN to the new reflector")
+        self.assertEqual(conn[10:11], b"A")
+        link = self.link(action="linking", reason="remote")
+        self.assertIsNotNone(link)
+        self.assertEqual((link["reflector"], link["module"]), ("M17-TWO", "A"))
+        self.assertIsNotNone(self.link(action="linking", reason="established", reflector="M17-TWO"))
+        gw.stop()
+        self.assertIn("by remote command over MQTT", gw.output())
+
+    def test_reflector_command_has_no_answer(self):
+        self.mqtt_gateway()
+        self.client.messages.clear()
+        self.client.publish("m17gw-e2e/command", "Reflector M17-TWO A")
+        self.assertIsNotNone(self.refl2.accept())
+        self.assertIsNone(self.client.wait_for(lambda t, p, r: t == "m17gw-e2e/response", timeout=1.0))
+
+    def test_empty_reflector_command_unlinks(self):
+        self.mqtt_gateway()
+        self.client.messages.clear()
+        self.client.publish("m17gw-e2e/command", "Reflector")
+        self.assertIsNotNone(self.refl.recv_until(lambda d: d[:4] == b"DISC"))
+        link = self.link(action="unlinked", reason="remote")
+        self.assertIsNotNone(link)
+        self.assertNotIn("reflector", link)
+        self.assertEqual(self.ask("status"), "m17:disc")
+
+    def test_commands_work_over_udp_too(self):
+        gw = self.mqtt_gateway()
+        self.assertEqual(gw.command("status"), "m17:conn")
+        self.client.messages.clear()
+        gw.command("Reflector M17-TWO A", reply=False)
+        self.assertIsNotNone(self.refl2.accept())
+        self.assertIsNotNone(self.link(action="linking", reason="remote", reflector="M17-TWO"))
+
+    def test_no_commands_when_remote_commands_are_off(self):
+        self.gateway(startup="M17-M17_C", mqtt_port=self.broker.port, remote=False)
+        self.assertIsNotNone(self.refl.wait_conn())
+        time.sleep(1.0)  # for the gateway to connect to the broker
+        self.refl.send(b"ACKN")
+        self.assertIsNotNone(self.link(action="linking", reason="established"))
+        self.client.publish("m17gw-e2e/command", "status")
+        self.client.publish("m17gw-e2e/command", "Reflector M17-TWO A")
+        self.assertIsNone(self.client.wait_for(lambda t, p, r: t == "m17gw-e2e/response", timeout=1.5))
+        self.assertIsNone(self.refl2.wait_conn(timeout=1.0))
+
+    # Arguably a bug: a retained command is acted on each time the gateway connects to the
+    # broker, so it overrides [Network] Startup at every start. m17-gateway ignores retained commands.
+    def test_retained_command_is_acted_on_at_startup(self):
+        self.client.publish("m17gw-e2e/command", "Reflector M17-TWO A", retain=True)
+        self.gateway(startup="M17-M17_C", mqtt_port=self.broker.port)
+        self.assertIsNotNone(self.refl2.accept(), "the retained command wasn't acted on")
+
+    def test_rf_link_and_unlink_say_user(self):
+        gw = self.mqtt_gateway()
+        self.client.messages.clear()
+        gw.mmdvm.transmit("N1ADJ", "M17-TWO A", frames=3)
+        self.assertIsNotNone(self.refl2.accept())
+        self.assertIsNotNone(self.link(action="linking", reason="user", reflector="M17-TWO"))
+        self.assertIsNotNone(self.link(action="linking", reason="established", reflector="M17-TWO"))
+        gw.mmdvm.transmit("N1ADJ", "UNLINK", frames=3, stream_id=0x2222)
+        self.assertIsNotNone(self.link(action="unlinked", reason="user"))
+
+    def test_nack_says_rejected(self):
+        self.gateway(startup="M17-M17_C", mqtt_port=self.broker.port)
+        self.assertIsNotNone(self.refl.wait_conn())
+        self.assertEqual(self.ask("status"), "m17:disc")
+        self.refl.send(b"NACK")
+        self.assertIsNotNone(self.link(action="failed", reason="rejected"))
+
+    def test_disc_says_failed(self):
+        self.mqtt_gateway()
+        self.client.messages.clear()
+        self.refl.send(b"DISC")
+        link = self.link(action="failed")
+        self.assertIsNotNone(link)
+        self.assertNotIn("reason", link)
+
+    def test_relink_after_disc_says_relinking(self):
+        self.mqtt_gateway(extra={"Network": {"RelinkAfterDisc": 2}})
+        self.client.messages.clear()
+        self.refl.send(b"DISC")
+        self.assertIsNotNone(self.link(action="failed"))
+        link = self.link(action="relinking")
+        self.assertIsNotNone(link, "no link message for linking again")
+        self.assertEqual((link["reflector"], link["module"]), ("M17-M17", "C"))
+        self.assertIsNotNone(self.refl.accept())
+        self.assertIsNotNone(self.link(action="linking", reason="established"))
+
+    def test_revert_says_timer(self):
+        gw = self.mqtt_gateway(revert=True, hang_time=2)
+        self.client.messages.clear()
+        gw.command("Reflector M17-TWO A", reply=False)
+        self.assertIsNotNone(self.refl2.accept())
+        self.assertIsNotNone(self.link(action="linking", reason="timer", reflector="M17-M17"), "no link message for the revert")
+
+    def test_stop_says_unlinked_and_stopping(self):
+        gw = self.mqtt_gateway()
+        self.client.messages.clear()
+        gw.stop()
+        self.assertIsNotNone(self.link(action="unlinked", reason="shutdown"))
+        status = self.client.wait_json("m17gw-e2e/json", "status")
+        self.assertIsNotNone(status)
+        self.assertEqual(status["message"], "M17Gateway is stopping")
+
+    def test_log_lines_with_mqtt_level(self):
+        gw = self.mqtt_gateway(extra={"Log": {"MQTTLevel": 1}})
+        self.client.messages.clear()
+        gw.command("Reflector M17-TWO A", reply=False)
+        line = self.client.wait_for(lambda t, p, r: t == "m17gw-e2e/log" and b"Switched to reflector M17-TWO" in p)
+        self.assertIsNotNone(line, "the log line didn't arrive on <Name>/log")
+
+    def test_no_log_lines_by_default(self):
+        gw = self.mqtt_gateway()
+        self.client.messages.clear()
+        gw.command("Reflector M17-TWO A", reply=False)
+        self.assertIsNotNone(self.refl2.accept())
+        self.assertIsNone(self.client.wait_for(lambda t, p, r: t == "m17gw-e2e/log", timeout=1.0))
+
+    # WaitForClear holds a Reflector command over MQTT as it does one over UDP
+    def test_wait_for_clear_holds_a_command_over_mqtt(self):
+        gw = self.mqtt_gateway(extra={"Remote Commands": {"WaitForClear": 1}})
+        sender = threading.Thread(target=gw.mmdvm.transmit, args=("N1ADJ", "ALL"), kwargs={"frames": 50})
+        sender.start()
+        time.sleep(0.5)
+        self.client.publish("m17gw-e2e/command", "Reflector M17-TWO A")
+        self.assertIsNone(self.refl2.wait_conn(timeout=1.0), "acted on during the transmission")
+        sender.join()
+        self.assertIsNotNone(self.refl2.accept(timeout=4.0), "not acted on after the transmission")
+        gw.stop()
+        self.assertIn('"Reflector M17-TWO A" over MQTT held until the channel is clear', gw.output())
+        self.assertIn("by remote command over MQTT", gw.output())
+
+    def test_without_wait_for_clear_a_command_over_mqtt_acts_at_once(self):
+        gw = self.mqtt_gateway()
+        sender = threading.Thread(target=gw.mmdvm.transmit, args=("N1ADJ", "ALL"), kwargs={"frames": 50})
+        sender.start()
+        time.sleep(0.5)
+        self.client.publish("m17gw-e2e/command", "Reflector M17-TWO A")
+        self.assertIsNotNone(self.refl2.accept(timeout=1.0), "not acted on at once")
+        sender.join()
 
 
 class SignalTest(GatewayTest):

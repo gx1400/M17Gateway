@@ -73,6 +73,7 @@ private:
 	sockaddr_storage  m_aprsAddr;
 	unsigned int      m_aprsAddrLen;
 	CUDPSocket        m_aprsSocket;
+	bool              m_useMQTT;
 #if defined(USE_GPSD)
 	bool              m_gpsdEnabled;
 	std::string       m_gpsdAddress;

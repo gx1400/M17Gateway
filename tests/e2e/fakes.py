@@ -15,8 +15,10 @@
 Everything is UDP on 127.0.0.1. No third-party modules.
 """
 
+import json
 import os
 import select
+import shutil
 import signal
 import socket
 import subprocess
@@ -82,7 +84,12 @@ def stream_frame(src, dst, fn, last=False, stream_id=0x1234, payload=None, crc=T
 
 def meta_text(frames):
     """The text sent in the META field of a voice stream's frames. The text comes in up to four
-    13-byte chunks that take turns; the first META byte's low four bits say which chunk it is."""
+    13-byte chunks that take turns; the first META byte's low four bits say which chunk it is.
+    Only the last transmission among the frames is read: an earlier one, such as an announcement
+    that was still being sent, has a text of its own, and the two would be mixed."""
+    if frames:
+        last = frames[-1][4:6]
+        frames = [f for f in frames if f[4:6] == last]
     chunks = {}
     for f in frames:
         control = f[20] & 0x0F
@@ -108,8 +115,10 @@ def frame_fields(frame):
 PACKET_TYPE = bytes([0x00, 0x02])  # packet, data
 
 
-def packet(src, dst, text):
-    lsf = bytearray(encode_callsign(dst) + encode_callsign(src) + PACKET_TYPE + bytes(14))
+def packet(src, dst, text, can=0):
+    # The channel access number is bits 7 to 10 of TYPE
+    kind = (int.from_bytes(PACKET_TYPE, "big") | (can << 7)).to_bytes(2, "big")
+    lsf = bytearray(encode_callsign(dst) + encode_callsign(src) + kind + bytes(14))
     lsf += crc16(lsf).to_bytes(2, "big")
     data = bytearray(b"\x05" + text.encode() + b"\x00")  # SMS
     data += crc16(data).to_bytes(2, "big")
@@ -117,13 +126,15 @@ def packet(src, dst, text):
 
 
 def packet_text(data):
-    """The sender, destination and SMS text of an M17P packet, with whether both CRCs are right."""
+    """The sender, destination, channel access number and SMS text of an M17P packet, with whether
+    both CRCs are right."""
     lsf = data[4:34]
     payload = data[34:]
     body, crc = payload[:-2], payload[-2:]
     ok = crc16(lsf[:28]) == int.from_bytes(lsf[28:30], "big") and crc16(body) == int.from_bytes(crc, "big")
     text = body[1:].split(b"\x00")[0].decode("ascii", "replace") if body[:1] == b"\x05" else None
-    return {"dst": decode_callsign(lsf[0:6]), "src": decode_callsign(lsf[6:12]), "text": text, "crc_ok": ok}
+    can = (int.from_bytes(lsf[12:14], "big") >> 7) & 0x0F
+    return {"dst": decode_callsign(lsf[0:6]), "src": decode_callsign(lsf[6:12]), "text": text, "crc_ok": ok, "can": can}
 
 
 def free_ports(n):
@@ -229,15 +240,191 @@ class FakeMMDVM(Endpoint):
         self.send(data, self.gateway)
 
 
+def find_broker():
+    """The mosquitto broker's path, or None. Debian installs it in /usr/sbin."""
+    return shutil.which("mosquitto") or shutil.which("mosquitto", path="/usr/sbin:/usr/local/sbin")
+
+
+class Broker:
+    """A real mosquitto broker on a free 127.0.0.1 port, taking anonymous clients."""
+
+    def __init__(self):
+        self.dir = tempfile.mkdtemp(prefix="m17gw-mqtt-")
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.bind(("127.0.0.1", 0))
+        self.port = s.getsockname()[1]
+        s.close()
+        conf = os.path.join(self.dir, "mosquitto.conf")
+        with open(conf, "w") as f:
+            # Started as root (in CI's container) it would change to a mosquitto user otherwise
+            f.write(f"listener {self.port} 127.0.0.1\nallow_anonymous true\npersistence false\nuser root\n")
+        self.log = open(os.path.join(self.dir, "broker.log"), "w")
+        self.proc = subprocess.Popen([find_broker(), "-c", conf], stdout=self.log, stderr=subprocess.STDOUT)
+        deadline = time.monotonic() + 5.0
+        while True:
+            try:
+                socket.create_connection(("127.0.0.1", self.port), timeout=0.2).close()
+                break
+            except OSError:
+                if time.monotonic() > deadline or self.proc.poll() is not None:
+                    self.close()
+                    raise RuntimeError("the mosquitto broker didn't start")
+                time.sleep(0.05)
+
+    def close(self):
+        if self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(3.0)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait()
+        if not self.log.closed:
+            self.log.close()
+
+
+class MqttClient:
+    """A small MQTT 3.1.1 client, QoS 0 only, which is all the tests need: it records what
+    arrives on its subscriptions as (topic, payload, retained)."""
+
+    def __init__(self, port, client_id="m17gw-e2e"):
+        self.sock = socket.create_connection(("127.0.0.1", port), timeout=2.0)
+        self.buffer = b""
+        self.messages = []
+        variable = self._string("MQTT") + bytes([4, 0x02]) + (60).to_bytes(2, "big") + self._string(client_id)
+        self._send(0x10, variable)
+        kind, body = self._read_packet(2.0)
+        if kind != 0x20 or body[1] != 0:
+            raise RuntimeError("the broker refused the connection")
+
+    @staticmethod
+    def _string(text):
+        data = text.encode()
+        return len(data).to_bytes(2, "big") + data
+
+    def _send(self, header, body):
+        length = len(body)
+        encoded = b""
+        while True:
+            digit = length % 128
+            length //= 128
+            encoded += bytes([digit | (0x80 if length else 0)])
+            if not length:
+                break
+        self.sock.sendall(bytes([header]) + encoded + body)
+
+    def _parse(self):
+        """One whole packet from the buffer as (first byte, body), or None."""
+        if len(self.buffer) < 2:
+            return None
+        length, shift, i = 0, 0, 1
+        while True:
+            if i >= len(self.buffer):
+                return None
+            digit = self.buffer[i]
+            length |= (digit & 0x7F) << shift
+            shift += 7
+            i += 1
+            if not digit & 0x80:
+                break
+        if len(self.buffer) < i + length:
+            return None
+        packet = (self.buffer[0], self.buffer[i:i + length])
+        self.buffer = self.buffer[i + length:]
+        return packet
+
+    def _read_packet(self, timeout):
+        deadline = time.monotonic() + timeout
+        while True:
+            packet = self._parse()
+            if packet is not None:
+                return packet
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None, None
+            ready, _, _ = select.select([self.sock], [], [], remaining)
+            if ready:
+                data = self.sock.recv(4096)
+                if not data:
+                    return None, None
+                self.buffer += data
+
+    def subscribe(self, *topics):
+        body = (1).to_bytes(2, "big") + b"".join(self._string(t) + b"\x00" for t in topics)
+        self._send(0x82, body)
+        while True:
+            kind, body = self._read_packet(2.0)
+            if kind is None:
+                raise RuntimeError("no SUBACK from the broker")
+            if kind & 0xF0 == 0x90:
+                return
+            self._record(kind, body)
+
+    def publish(self, topic, payload, retain=False):
+        if isinstance(payload, str):
+            payload = payload.encode()
+        self._send(0x30 | (0x01 if retain else 0), self._string(topic) + payload)
+
+    def _record(self, kind, body):
+        if kind is not None and kind & 0xF0 == 0x30:
+            n = int.from_bytes(body[0:2], "big")
+            self.messages.append((body[2:2 + n].decode(), body[2 + n:], bool(kind & 0x01)))
+
+    def pump(self, duration):
+        """Read for a while."""
+        deadline = time.monotonic() + duration
+        while time.monotonic() < deadline:
+            kind, body = self._read_packet(deadline - time.monotonic())
+            self._record(kind, body)
+
+    def wait_for(self, predicate, timeout=5.0):
+        """The first recorded or arriving message (topic, payload, retained) the predicate accepts,
+        which is then removed along with everything before it. None after the timeout."""
+        deadline = time.monotonic() + timeout
+        while True:
+            for i, message in enumerate(self.messages):
+                if predicate(*message):
+                    del self.messages[:i + 1]
+                    return message
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            kind, body = self._read_packet(remaining)
+            self._record(kind, body)
+
+    def wait_json(self, topic, key, predicate=lambda v: True, timeout=5.0):
+        """The value under key of the next JSON message on the topic that has it and that the predicate accepts."""
+        def match(t, payload, retained):
+            if t != topic:
+                return False
+            try:
+                value = json.loads(payload).get(key)
+            except ValueError:
+                return False
+            return value is not None and predicate(value)
+        message = self.wait_for(match, timeout)
+        return None if message is None else json.loads(message[1])[key]
+
+    def close(self):
+        try:
+            self._send(0xE0, b"")
+        except OSError:
+            pass
+        self.sock.close()
+
+
 class Gateway:
     """The real binary with a generated configuration. Use as a context manager."""
 
     def __init__(self, binary, hosts, startup="", remote=True, voice=False, audio_dir="", extra=None,
-                 hosts2=None, revert=False, hang_time=240):
+                 hosts2=None, revert=False, hang_time=240, mqtt_port=None):
         self.binary = binary
         self.dir = tempfile.mkdtemp(prefix="m17gw-e2e-")
         self.gateway_port, self.rpt_port, self.network_port, self.remote_port = free_ports(4)
         self.log_path = os.path.join(self.dir, "stdout.log")
+        # Without a broker of the test's own the configuration has no [MQTT] section, like one
+        # from before MQTT, and so MQTT is off
+        self.mqtt_name = "m17gw-e2e"
 
         hosts_file = os.path.join(self.dir, "M17Hosts.txt")
         with open(hosts_file, "w") as f:
@@ -260,6 +447,9 @@ class Gateway:
                         "ReloadTime": 0, "Revert": 1 if revert else 0, "HangTime": hang_time, "Debug": 0},
             "Remote Commands": {"Enable": 1 if remote else 0, "Port": self.remote_port},
         }
+        if mqtt_port is not None:
+            # No Enable key, like a configuration written for MQTT before there was one
+            sections["MQTT"] = {"Address": "127.0.0.1", "Port": mqtt_port, "Keepalive": 60, "Auth": 0, "Name": self.mqtt_name}
         if startup:
             sections["Network"]["Startup"] = startup
         for section, keys in (extra or {}).items():

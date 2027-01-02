@@ -17,12 +17,16 @@
  */
 
 #include "APRSWriter.h"
+#include "MQTTConnection.h"
 #include "Log.h"
 
 #include <cstdio>
 #include <cassert>
 #include <cstring>
 #include <cmath>
+
+// The MQTT connection, null when MQTT is off
+extern CMQTTConnection* m_mqtt;
 
 #if defined(USE_GPSD)
 // Mobile beacon timing, as in the gpsd support of G4KLX's gateways
@@ -44,7 +48,8 @@ m_desc(),
 m_symbol(),
 m_aprsAddr(),
 m_aprsAddrLen(0U),
-m_aprsSocket()
+m_aprsSocket(),
+m_useMQTT(false)
 #if defined(USE_GPSD)
 ,m_gpsdEnabled(false),
 m_gpsdAddress(),
@@ -116,7 +121,10 @@ void CAPRSWriter::setGPSDLocation(const std::string& address, const std::string&
 
 bool CAPRSWriter::open()
 {
-	if (m_aprsAddrLen == 0U) {
+	// With MQTT the APRS Gateway takes the packets from the broker, without it over UDP as before
+	m_useMQTT = m_mqtt != nullptr;
+
+	if (!m_useMQTT && m_aprsAddrLen == 0U) {
 		LogError("Unable to resolve the address of the APRS Gateway");
 		return false;
 	}
@@ -126,11 +134,15 @@ bool CAPRSWriter::open()
 	if (m_gpsdEnabled && !connectGPSD())
 		m_gpsdTimer.start();
 #endif
-	bool ret = m_aprsSocket.open(m_aprsAddr);
-	if (!ret)
-		return false;
+	if (m_useMQTT) {
+		LogMessage("APRS is sent to the APRS Gateway over MQTT");
+	} else {
+		bool ret = m_aprsSocket.open(m_aprsAddr);
+		if (!ret)
+			return false;
 
-	LogMessage("Opened connection to the APRS Gateway");
+		LogMessage("Opened connection to the APRS Gateway");
+	}
 
 	m_idTimer.setTimeout(60U);
 	m_idTimer.start();
@@ -145,7 +157,12 @@ void CAPRSWriter::write(const char* data)
 	if (m_debug)
 		LogDebug("APRS ==> %s", data);
 
-	m_aprsSocket.write((unsigned char*)data, (unsigned int)::strlen(data), m_aprsAddr, m_aprsAddrLen);
+	if (m_useMQTT) {
+		if (m_mqtt != nullptr)
+			m_mqtt->publish("aprs-gateway/aprs", data);
+	} else {
+		m_aprsSocket.write((unsigned char*)data, (unsigned int)::strlen(data), m_aprsAddr, m_aprsAddrLen);
+	}
 }
 
 void CAPRSWriter::clock(unsigned int ms)
@@ -201,7 +218,8 @@ void CAPRSWriter::clock(unsigned int ms)
 
 void CAPRSWriter::close()
 {
-	m_aprsSocket.close();
+	if (!m_useMQTT)
+		m_aprsSocket.close();
 
 #if defined(USE_GPSD)
 	if (m_gpsdEnabled && m_gpsdConnected) {

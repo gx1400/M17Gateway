@@ -50,6 +50,9 @@ TEST(conf_sample_ini)
 	CHECK(!conf.getAPRSEnabled());
 	CHECK(!conf.getGPSDEnabled());
 
+	// The sample file has MQTT on, as it was before [MQTT] Enable
+	CHECK(conf.getMQTTEnabled());
+
 	CHECK(conf.getVoiceEnabled());
 	CHECK_EQ(conf.getVoiceLanguage(), std::string("en_GB"));
 	CHECK_EQ(conf.getVoiceDirectory(), std::string("./Audio"));
@@ -82,9 +85,57 @@ TEST(conf_defaults)
 	CHECK_EQ(conf.getVoiceLanguage(), std::string("en_GB"));
 	CHECK(!conf.getRemoteCommandsEnabled());
 	CHECK_EQ(conf.getRemoteCommandsPort(), (unsigned short)6076U);
+	CHECK(!conf.getMQTTEnabled());
 	CHECK_EQ(conf.getAPRSAddress(), std::string("127.0.0.1"));
 	CHECK_EQ(conf.getAPRSPort(), 8673U);
+	CHECK_EQ(conf.getMQTTAddress(), std::string("127.0.0.1"));
+	CHECK_EQ(conf.getMQTTPort(), (unsigned short)1883U);
+	CHECK_EQ(conf.getMQTTKeepalive(), 60U);
+	CHECK(!conf.getMQTTAuthEnabled());
+	CHECK_EQ(conf.getMQTTName(), std::string("m17-gateway"));
 	CHECK_EQ(conf.getGPSDPort(), std::string("2947"));
+}
+
+// MQTT is on when the file has an [MQTT] section, as every file written for MQTT before [MQTT] Enable
+// has, and off when it has none, as every file from before MQTT has. Enable overrides both ways.
+TEST(conf_mqtt_enable)
+{
+	CTempFile none("[General]\nCallsign=N1ADJ\n");
+	CConf conf1(none.path());
+	CHECK(conf1.read());
+	CHECK(!conf1.getMQTTEnabled());
+
+	CTempFile section("[General]\nCallsign=N1ADJ\n\n[MQTT]\nAddress=192.0.2.1\nPort=1884\n");
+	CConf conf2(section.path());
+	CHECK(conf2.read());
+	CHECK(conf2.getMQTTEnabled());
+	CHECK_EQ(conf2.getMQTTAddress(), std::string("192.0.2.1"));
+
+	CTempFile empty("[General]\nCallsign=N1ADJ\n\n[MQTT]\n");
+	CConf conf3(empty.path());
+	CHECK(conf3.read());
+	CHECK(conf3.getMQTTEnabled());
+
+	CTempFile off("[General]\nCallsign=N1ADJ\n\n[MQTT]\nEnable=0\nAddress=192.0.2.1\n");
+	CConf conf4(off.path());
+	CHECK(conf4.read());
+	CHECK(!conf4.getMQTTEnabled());
+
+	CTempFile on("[General]\nCallsign=N1ADJ\n\n[MQTT]\nEnable=1\n");
+	CConf conf5(on.path());
+	CHECK(conf5.read());
+	CHECK(conf5.getMQTTEnabled());
+}
+
+// Without MQTT, APRS goes to this address and port over UDP
+TEST(conf_aprs_address)
+{
+	CTempFile ini("[General]\nCallsign=N1ADJ\n\n[APRS]\nEnable=1\nAddress=192.0.2.7\nPort=8674\n");
+	CConf conf(ini.path());
+	CHECK(conf.read());
+	CHECK(conf.getAPRSEnabled());
+	CHECK_EQ(conf.getAPRSAddress(), std::string("192.0.2.7"));
+	CHECK_EQ(conf.getAPRSPort(), 8674U);
 }
 
 // RelinkAfterDisc is off unless set, including in the sample file
