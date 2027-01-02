@@ -36,6 +36,7 @@ public:
 	std::string  getRptAddress() const;
 	unsigned short getRptPort() const;
 	unsigned short getMyPort() const;
+	std::string  getMyAddress() const;
 	bool         getDebug() const;
 	bool         getDaemon() const;
 	std::vector<std::string> getRFDrop() const;
@@ -90,6 +91,7 @@ public:
 	// The Remote Commands section
 	bool           getRemoteCommandsEnabled() const;
 	unsigned short getRemoteCommandsPort() const;
+	std::string    getRemoteCommandsAddress() const;
 
 private:
 	std::string  m_file;
@@ -98,6 +100,7 @@ private:
 	std::string  m_rptAddress;
 	unsigned short m_rptPort;
 	unsigned short m_myPort;
+	std::string  m_myAddress;
 	bool         m_debug;
 	bool         m_daemon;
 	std::vector<std::string> m_rfDrop;
@@ -145,6 +148,7 @@ private:
 
 	bool           m_remoteCommandsEnabled;
 	unsigned short m_remoteCommandsPort;
+	std::string    m_remoteCommandsAddress;
 };
 
 #endif

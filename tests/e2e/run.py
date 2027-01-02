@@ -19,6 +19,7 @@ They pin what the gateway does today, so a later change shows which behaviour it
 
 import os
 import signal
+import socket
 import sys
 import time
 import unittest
@@ -201,6 +202,49 @@ class StartupTest(GatewayTest):
     def test_pings_mmdvm(self):
         gw = self.gateway()
         self.assertIsNotNone(gw.mmdvm.recv_until(lambda d: d[:4] == b"PING", timeout=7.0))
+
+
+def udp_listen_addresses(port):
+    """The local addresses of UDP sockets bound to the port, from /proc/net/udp and udp6."""
+    found = set()
+    for name, width in (("/proc/net/udp", 8), ("/proc/net/udp6", 32)):
+        try:
+            with open(name) as f:
+                next(f)
+                for line in f:
+                    local = line.split()[1]
+                    addr, p = local.split(":")
+                    if int(p, 16) == port:
+                        found.add(addr if width == 32 else socket.inet_ntoa(bytes.fromhex(addr)[::-1]))
+        except FileNotFoundError:
+            pass
+    return found
+
+
+class ListenAddressTest(GatewayTest):
+    """[General] LocalAddress and [Remote Commands] Address: unset, every interface as before."""
+
+    def test_default_is_every_interface(self):
+        gw = self.gateway()
+        self.assertEqual(udp_listen_addresses(gw.remote_port), {"0.0.0.0"})
+        self.assertEqual(udp_listen_addresses(gw.gateway_port), {"0.0.0.0"})
+
+    def test_remote_commands_on_loopback(self):
+        gw = self.gateway(extra={"Remote Commands": {"Address": "127.0.0.1"}})
+        self.assertEqual(udp_listen_addresses(gw.remote_port), {"127.0.0.1"})
+        self.assertEqual(gw.command("status"), "m17:disc")
+
+    def test_mmdvm_port_on_loopback(self):
+        gw = self.linked_gateway(extra={"General": {"LocalAddress": "127.0.0.1"}})
+        self.assertEqual(udp_listen_addresses(gw.gateway_port), {"127.0.0.1"})
+        gw.mmdvm.transmit("N1ADJ", "ALL      ", frames=2)
+        self.assertEqual(len(self.refl.collect(1.0, is_stream)), 2)
+
+    def test_bad_remote_address_leaves_the_gateway_running(self):
+        gw = self.gateway(extra={"Remote Commands": {"Address": "192.0.2.1"}})
+        self.assertIsNone(gw.command("status", timeout=0.5))
+        self.assertIsNone(gw.proc.poll(), "the gateway exited")
+        self.assertIn("Cannot bind", gw.output())
 
 
 class RemoteCommandTest(GatewayTest):

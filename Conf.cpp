@@ -48,6 +48,7 @@ m_suffix("M"),
 m_rptAddress(),
 m_rptPort(0U),
 m_myPort(0U),
+m_myAddress(),
 m_debug(false),
 m_daemon(false),
 m_rfDrop(),
@@ -87,7 +88,8 @@ m_networkStartup(),
 m_networkRevert(false),
 m_networkDebug(false),
 m_remoteCommandsEnabled(false),
-m_remoteCommandsPort(6076U)
+m_remoteCommandsPort(6076U),
+m_remoteCommandsAddress()
 {
 }
 
@@ -175,6 +177,8 @@ bool CConf::read()
 				m_rptPort = (unsigned short)::atoi(value);
 			else if (::strcmp(key, "LocalPort") == 0)
 				m_myPort = (unsigned short)::atoi(value);
+			else if (::strcmp(key, "LocalAddress") == 0)
+				m_myAddress = value;
 			else if (::strcmp(key, "Debug") == 0)
 				m_debug = ::atoi(value) == 1;
 			else if (::strcmp(key, "Daemon") == 0)
@@ -275,6 +279,8 @@ bool CConf::read()
 				m_remoteCommandsEnabled = ::atoi(value) == 1;
 			else if (::strcmp(key, "Port") == 0)
 				m_remoteCommandsPort = (unsigned short)::atoi(value);
+			else if (::strcmp(key, "Address") == 0)
+				m_remoteCommandsAddress = value;
 		}
 	}
 
@@ -306,6 +312,11 @@ unsigned short CConf::getRptPort() const
 unsigned short CConf::getMyPort() const
 {
 	return m_myPort;
+}
+
+std::string CConf::getMyAddress() const
+{
+	return m_myAddress;
 }
 
 bool CConf::getDebug() const
@@ -506,4 +517,9 @@ bool CConf::getRemoteCommandsEnabled() const
 unsigned short CConf::getRemoteCommandsPort() const
 {
 	return m_remoteCommandsPort;
+}
+
+std::string CConf::getRemoteCommandsAddress() const
+{
+	return m_remoteCommandsAddress;
 }

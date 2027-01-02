@@ -28,8 +28,8 @@
 
 const unsigned int BUFFER_LENGTH = 1000U;
 
-CRptNetwork::CRptNetwork(unsigned short localPort, const std::string& gwyAddress, unsigned short gwyPort, bool debug) :
-m_socket(localPort),
+CRptNetwork::CRptNetwork(unsigned short localPort, const std::string& gwyAddress, unsigned short gwyPort, bool debug, const std::string& localAddress) :
+m_socket(localAddress, localPort),
 m_addr(),
 m_addrLen(0U),
 m_debug(debug),
