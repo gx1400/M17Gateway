@@ -104,6 +104,7 @@ m_mqttTelemetry(60U),
 m_mqttStreamEvents(false),
 m_mqttTLSEnabled(false),
 m_mqttCAFile(),
+m_mqttCommandTopic(),
 m_remoteCommandsEnabled(false),
 m_remoteCommandsPort(6076U),
 m_remoteCommandsAddress(),
@@ -331,6 +332,8 @@ bool CConf::read()
 				m_mqttTLSEnabled = ::atoi(value) == 1;
 			else if (::strcmp(key, "CAFile") == 0)
 				m_mqttCAFile = value;
+			else if (::strcmp(key, "CommandTopic") == 0)
+				m_mqttCommandTopic = value;
 		} else if (section == SECTION::REMOTE_COMMANDS) {
 			if (::strcmp(key, "Enable") == 0)
 				m_remoteCommandsEnabled = ::atoi(value) == 1;
@@ -656,6 +659,11 @@ bool CConf::getMQTTTLSEnabled() const
 std::string CConf::getMQTTCAFile() const
 {
 	return m_mqttCAFile;
+}
+
+std::string CConf::getMQTTCommandTopic() const
+{
+	return m_mqttCommandTopic;
 }
 
 std::string CConf::getRemoteCommandsAddress() const

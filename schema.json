@@ -78,6 +78,30 @@
 		"required": ["timestamp", "schema", "source", "src_callsign", "duration", "frames", "frames_missing", "complete"]
 	},
 
+	"request": {
+		"$comment": "Not published by the gateway: what it takes on <Name>/<CommandTopic>, with [MQTT] CommandTopic set. At most 512 bytes.",
+		"type": "object",
+		"id": {"$comment": "The sender's, to match the answer to the request: a string of at most 64 characters, or a whole number", "type": ["string", "integer"]},
+		"command": {"$comment": "A remote command as on <Name>/command: Reflector <name> <module>, Reflector (to unlink), status, host. At most 99 bytes.", "type": "string"},
+		"required": ["command"]
+	},
+
+	"request/response": {
+		"$comment": "Published on <Name>/<CommandTopic>/response as {\"response\": {...}}, not retained, once for every request.",
+		"type": "object",
+		"timestamp": {"$ref": "#/$defs/timestamp"},
+		"schema": {"$ref": "#/$defs/schema"},
+		"id": {"$comment": "The request's, when it had one that could be read", "type": ["string", "integer"]},
+		"result": {"$comment": "accepted: acted on or answered. held: a Reflector command waiting for a clear channel, state/link shows it and what becomes of it. refused: nothing was done.", "type": "string", "enum": ["accepted", "held", "refused"]},
+		"reason": {
+			"$comment": "For refused. too_long: over 512 bytes, or a command over 99. invalid_json: not a JSON object. invalid_id. retained: a retained message. no_command. unknown_command. unknown_reflector: not in the hosts files. invalid_module: not A to Z.",
+			"type": "string",
+			"enum": ["too_long", "invalid_json", "invalid_id", "retained", "no_command", "unknown_command", "unknown_reflector", "invalid_module"]
+		},
+		"reply": {"$comment": "For status and host, what <Name>/response would have had", "type": "string"},
+		"required": ["timestamp", "schema", "result"]
+	},
+
 	"telemetry": {
 		"$comment": "Published on <Name>/telemetry as {\"telemetry\": {...}}, not retained, every [MQTT] Telemetry seconds. Apart from the timestamp, numbers only. Counters count from the start of the program and never go back while it runs; uptime going back means it restarted. No callsigns.",
 		"type": "object",
@@ -138,7 +162,8 @@
 			"gpsd": {"type": "boolean"},
 			"telemetry": {"type": "integer"},
 			"stream_events": {"type": "boolean"},
-			"tls": {"type": "boolean"}
+			"tls": {"type": "boolean"},
+			"command_topic": {"$comment": "Empty when there is none", "type": "string"}
 		},
 		"required": ["timestamp", "schema", "program", "version", "commit", "started", "callsign", "options", "features"]
 	}

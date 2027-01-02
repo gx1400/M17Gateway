@@ -98,6 +98,7 @@ TEST(conf_defaults)
 	CHECK(!conf.getMQTTStreamEvents());
 	CHECK(!conf.getMQTTTLSEnabled());
 	CHECK_EQ(conf.getMQTTCAFile(), std::string(""));
+	CHECK_EQ(conf.getMQTTCommandTopic(), std::string(""));
 	CHECK_EQ(conf.getGPSDPort(), std::string("2947"));
 }
 
@@ -189,6 +190,19 @@ TEST(conf_mqtt_tls)
 	CHECK(conf.read());
 	CHECK(conf.getMQTTTLSEnabled());
 	CHECK_EQ(conf.getMQTTCAFile(), std::string("/etc/ssl/ca.pem"));
+}
+
+// No answering command topic unless one is named, also with the sample file
+TEST(conf_mqtt_command_topic)
+{
+	CConf sample(SOURCE_DIR "/M17Gateway.ini");
+	CHECK(sample.read());
+	CHECK_EQ(sample.getMQTTCommandTopic(), std::string(""));
+
+	CTempFile on("[General]\nCallsign=N1ADJ\n\n[MQTT]\nCommandTopic=request\n");
+	CConf conf(on.path());
+	CHECK(conf.read());
+	CHECK_EQ(conf.getMQTTCommandTopic(), std::string("request"));
 }
 
 // Without MQTT, APRS goes to this address and port over UDP
