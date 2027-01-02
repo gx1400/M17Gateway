@@ -55,11 +55,16 @@ enum class M17_STATUS {
 // that is longer is refused
 const unsigned int REMOTE_COMMAND_MAX_LENGTH = 99U;
 
-// A command as it arrived over MQTT. One that is too long is queued without its text.
+// A request on the answering command topic ([MQTT] CommandTopic) is JSON around a command, at most this long
+const unsigned int REMOTE_REQUEST_MAX_LENGTH = 512U;
+
+// A command as it arrived over MQTT, or a request on the answering command topic. One that is too
+// long is queued without its text.
 struct MQTTCommand {
 	std::string  m_text;
 	unsigned int m_length;
 	bool         m_retained;
+	bool         m_request;
 };
 
 // Counted from the start and never reset, for the telemetry message
@@ -153,9 +158,12 @@ private:
 	void writeStreamEvent(const std::string& src, unsigned int ms, unsigned int frames, unsigned int missing, bool complete);
 	// Whether the stream frame starts a stream, given the last one's id and whether it is still going
 	static bool startsStream(const unsigned char* frame, uint16_t& id, bool& open);
-	void queueCommand(const unsigned char* command, unsigned int length, bool retained);
+	void queueCommand(const unsigned char* command, unsigned int length, bool retained, bool request);
 	bool nextCommand(MQTTCommand& command);
 	static void onCommand(const unsigned char* command, unsigned int length, bool retained);
+	static void onRequest(const unsigned char* request, unsigned int length, bool retained);
+	// [MQTT] CommandTopic when it can be used, else empty
+	std::string commandTopic() const;
 };
 
 #endif

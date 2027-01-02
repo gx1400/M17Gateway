@@ -1791,6 +1791,182 @@ class MqttQosTest(MqttBase):
         self.assertEqual(late.qos, {"m17gw-e2e/state/link": 1, "m17gw-e2e/json": 1})
 
 
+class MqttRequestTest(MqttBase):
+    """[MQTT] CommandTopic: the remote commands as JSON requests on <Name>/<CommandTopic>, each
+    answered on <Name>/<CommandTopic>/response."""
+
+    ON = {"MQTT": {"CommandTopic": "request"}}
+
+    def request(self, payload, timeout=5.0, retain=False):
+        """Publishes the request, a dict or raw text; the answer."""
+        if isinstance(payload, dict):
+            payload = json.dumps(payload)
+        self.client.publish("m17gw-e2e/request", payload, retain=retain)
+        return self.client.wait_json("m17gw-e2e/request/response", "response", timeout=timeout)
+
+    def answers(self, seconds=1.5):
+        """Every answer that arrives in the time."""
+        self.client.pump(seconds)
+        return [json.loads(p)["response"] for t, p, r in self.client.messages if t == "m17gw-e2e/request/response"]
+
+    def test_status_and_host_are_answered(self):
+        self.mqtt_gateway(extra=self.ON)
+        answer = self.request({"id": "a1", "command": "status"})
+        self.assertIsNotNone(answer, "no answer")
+        self.assertEqual((answer["id"], answer["result"], answer["reply"], answer["schema"]), ("a1", "accepted", "m17:conn", 1))
+        self.assertNotIn("reason", answer)
+        self.assertRegex(answer["timestamp"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$")
+        self.client.messages.clear()
+        answer = self.request({"id": 7, "command": "host"})
+        self.assertEqual((answer["id"], answer["result"], answer["reply"]), (7, "accepted", 'm17:"M17-M17_C"'))
+
+    def test_reflector_is_accepted_and_acted_on(self):
+        self.mqtt_gateway(extra=self.ON)
+        self.client.messages.clear()
+        events = MqttClient(self.broker.port, "m17gw-e2e-events")
+        self.addCleanup(events.close)
+        events.subscribe("m17gw-e2e/event/link")
+        answer = self.request({"id": "go", "command": "Reflector M17-TWO A"})
+        self.assertEqual((answer["id"], answer["result"]), ("go", "accepted"))
+        self.assertNotIn("reply", answer)
+        self.assertIsNotNone(self.refl2.accept())
+        event = events.wait_json("m17gw-e2e/event/link", "link", lambda v: v["cause"] == "command")
+        self.assertIsNotNone(event)
+        self.assertEqual((event["by"], event["reflector"]), ("mqtt", "M17-TWO"))
+
+    def test_unlink_is_accepted(self):
+        self.mqtt_gateway(extra=self.ON)
+        self.client.messages.clear()
+        self.assertEqual(self.request({"id": 1, "command": "Reflector"})["result"], "accepted")
+        self.assertIsNotNone(self.state("link", lambda s: s["state"] == "unlinked"))
+
+    def test_without_an_id(self):
+        self.mqtt_gateway(extra=self.ON)
+        self.client.messages.clear()
+        answer = self.request({"command": "status"})
+        self.assertEqual(answer["result"], "accepted")
+        self.assertNotIn("id", answer)
+
+    # On <Name>/command an unknown reflector unlinks. Here it is refused, and nothing is done.
+    def test_unknown_reflector_is_refused_and_the_link_is_left(self):
+        gw = self.mqtt_gateway(extra=self.ON)
+        self.client.messages.clear()
+        answer = self.request({"id": "x", "command": "Reflector M17-XXX A"})
+        self.assertEqual((answer["id"], answer["result"], answer["reason"]), ("x", "refused", "unknown_reflector"))
+        self.assertEqual(gw.command("status"), "m17:conn")
+        self.assertEqual(gw.command("host"), 'm17:"M17-M17_C"')
+
+    def test_invalid_module_is_refused_and_the_link_is_left(self):
+        gw = self.mqtt_gateway(extra=self.ON)
+        self.client.messages.clear()
+        answer = self.request({"id": "x", "command": "Reflector M17-TWO 1"})
+        self.assertEqual((answer["result"], answer["reason"]), ("refused", "invalid_module"))
+        self.assertEqual(gw.command("host"), 'm17:"M17-M17_C"')
+
+    def test_held_until_the_channel_is_clear(self):
+        gw = self.mqtt_gateway(extra={"MQTT": {"CommandTopic": "request"}, "Remote Commands": {"WaitForClear": 1}})
+        sender = threading.Thread(target=gw.mmdvm.transmit, args=("N1ADJ", "ALL"), kwargs={"frames": 60})
+        sender.start()
+        time.sleep(0.5)
+        self.client.messages.clear()
+        answer = self.request({"id": "later", "command": "Reflector M17-TWO A"})
+        self.assertEqual((answer["id"], answer["result"]), ("later", "held"))
+        self.assertIsNotNone(self.state("link", lambda s: s.get("held_command") == "Reflector M17-TWO A", timeout=2.0))
+        sender.join()
+        self.assertIsNotNone(self.refl2.accept(timeout=4.0))
+        # One answer for the request, not a second when it is acted on
+        self.assertEqual(self.answers(1.0), [])
+
+    def test_what_is_refused(self):
+        gw = self.mqtt_gateway(extra=self.ON)
+        cases = [
+            ("not json", None, "invalid_json"),
+            ("[1, 2]", None, "invalid_json"),
+            ({"id": "n", "text": "status"}, "n", "no_command"),
+            ({"id": "n", "command": 5}, "n", "no_command"),
+            ({"id": "u", "command": "reboot"}, "u", "unknown_command"),
+            ({"id": "l", "command": "Reflector M17-TWO A".ljust(100)}, None, None),
+            ({"id": "c", "command": "Reflector " + "X" * 95}, "c", "too_long"),
+            ({"id": "p", "command": "status", "padding": "X" * 500}, None, "too_long"),
+            ({"id": [1], "command": "status"}, None, "invalid_id"),
+            ({"id": "i" * 65, "command": "status"}, None, "invalid_id"),
+            ({"id": 1.5, "command": "status"}, None, "invalid_id"),
+        ]
+        for payload, id_, reason in cases:
+            self.client.messages.clear()
+            answer = self.request(payload)
+            self.assertIsNotNone(answer, payload)
+            if reason is None:
+                # Spaces at the end don't count: the command is 19 bytes
+                self.assertEqual(answer["result"], "accepted", payload)
+                self.assertIsNotNone(self.refl2.accept())
+                continue
+            self.assertEqual((answer["result"], answer["reason"], answer.get("id")), ("refused", reason, id_), payload)
+        gw.stop()
+        self.assertIn("Request over MQTT refused: unknown_command", gw.output())
+        self.assertNotIn("reboot", gw.output())
+        self.assertNotIn("XXXX", gw.output())
+
+    # Retained, it would come again at every connect: never acted on, also with RetainedCommands=1
+    def test_retained_request_is_refused(self):
+        self.client.publish("m17gw-e2e/request", json.dumps({"id": "r", "command": "Reflector M17-TWO A"}), retain=True)
+        watcher = MqttClient(self.broker.port, "m17gw-e2e-watcher")
+        self.addCleanup(watcher.close)
+        watcher.subscribe("m17gw-e2e/request/response")
+        self.mqtt_gateway(extra={"MQTT": {"CommandTopic": "request", "RetainedCommands": 1}})
+        watcher.pump(1.0)
+        answers = [json.loads(p)["response"] for t, p, r in watcher.messages]
+        self.assertEqual([(a["id"], a["result"], a["reason"]) for a in answers], [("r", "refused", "retained")])
+        self.assertIsNone(self.refl2.wait_conn(timeout=1.0), "the retained request was acted on")
+
+    def test_answers_are_not_retained(self):
+        self.mqtt_gateway(extra=self.ON)
+        self.assertIsNotNone(self.request({"id": 1, "command": "status"}))
+        self.assertIsNone(self.retained("m17gw-e2e/request/response", timeout=1.0))
+
+    def test_refused_requests_are_counted(self):
+        self.mqtt_gateway(extra={"MQTT": {"CommandTopic": "request", "Telemetry": 1}})
+        self.request({"id": 1, "command": "reboot"})
+        self.request("not json")
+        self.assertIsNotNone(self.telemetry(lambda t: t["commands_refused"] == 2), "the refused requests aren't counted")
+
+    # Off unless named: nothing listens on the topic
+    def test_off_by_default(self):
+        self.mqtt_gateway()
+        self.client.messages.clear()
+        self.assertIsNone(self.request({"id": 1, "command": "Reflector M17-TWO A"}, timeout=1.5))
+        self.assertIsNone(self.refl2.wait_conn(timeout=0.5))
+        self.assertEqual(self.state("info")["features"]["command_topic"], "")
+
+    # <Name>/command is as it was: a Reflector command there gets no answer, on either topic
+    def test_the_old_topic_is_unchanged(self):
+        self.mqtt_gateway(extra=self.ON)
+        self.assertEqual(self.state("info")["features"]["command_topic"], "request")
+        self.client.messages.clear()
+        self.client.publish("m17gw-e2e/command", "Reflector M17-TWO A")
+        self.assertIsNotNone(self.refl2.accept())
+        self.client.pump(1.0)
+        topics = {t for t, p, r in self.client.messages}
+        self.assertNotIn("m17gw-e2e/response", topics)
+        self.assertNotIn("m17gw-e2e/request/response", topics)
+        self.assertEqual(self.ask("status"), "m17:conn")
+
+    # A name that is taken, or isn't one level, isn't used, and the gateway says so
+    def test_unusable_names(self):
+        for name in ("command", "state", "a/b", "a+b"):
+            gw = self.mqtt_gateway(linked=False, extra={"MQTT": {"CommandTopic": name}})
+            self.assertEqual(self.state("info")["features"]["command_topic"], "", name)
+            gw.stop()
+            self.assertIn(f"[MQTT] CommandTopic={name} isn't used", gw.output())
+
+    def test_needs_remote_commands(self):
+        gw = self.gateway(startup="M17-M17_C", mqtt_port=self.broker.port, remote=False, extra=self.ON)
+        self.assertIsNotNone(self.refl.accept())
+        self.assertIsNone(self.request({"id": 1, "command": "status"}, timeout=1.5))
+        gw.stop()
+        self.assertIn("[MQTT] CommandTopic=request isn't used", gw.output())
+
+
 class SignalTest(GatewayTest):
     # SIGHUP restarts the gateway in the same process, reading the configuration again
     def test_sighup_restarts_and_relinks(self):

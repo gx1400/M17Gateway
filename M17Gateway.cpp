@@ -515,6 +515,15 @@ int CM17Gateway::run()
 		if (m_conf.getRemoteCommandsEnabled())
 			subscriptions.push_back(std::make_pair("command", CM17Gateway::onCommand));
 
+		// The same commands wrapped in JSON on <Name>/<CommandTopic>, each answered on
+		// <Name>/<CommandTopic>/response with what became of it
+		if (!m_conf.getMQTTCommandTopic().empty()) {
+			if (commandTopic().empty())
+				LogWarning("[MQTT] CommandTopic=%s isn't used, it needs [Remote Commands] Enable=1 and a name of its own without / + # or spaces", m_conf.getMQTTCommandTopic().c_str());
+			else
+				subscriptions.push_back(std::make_pair(commandTopic(), CM17Gateway::onRequest));
+		}
+
 		m_mqtt = new CMQTTConnection(m_conf.getMQTTAddress(), m_conf.getMQTTPort(), m_conf.getMQTTName(), m_conf.getMQTTAuthEnabled(), m_conf.getMQTTUsername(), m_conf.getMQTTPassword(), subscriptions, m_conf.getMQTTKeepalive(), MQTT_QOS::AT_LEAST_ONCE);
 		// <Name>/availability says online, retained, while the gateway is connected to the broker, and
 		// offline once it has stopped or the broker has lost it
@@ -795,6 +804,108 @@ int CM17Gateway::run()
 
 		return processCommand(command, via);
 	};
+
+#if !defined(NO_MQTT)
+	// A request on the answering command topic: {"id": ..., "command": "..."}, the command being one of
+	// the remote commands. Every request is answered, with its id, as accepted, held (for a clear
+	// channel) or refused and why. Unlike on <Name>/command, a Reflector command that names a
+	// reflector or module that doesn't exist is refused and changes nothing: refused always means
+	// that nothing was done.
+	const std::string requestTopic = commandTopic();
+	auto handleRequest = [&](const MQTTCommand& request) {
+		nlohmann::json id;
+
+		auto answer = [&](const std::string& result, const std::string& reason, const std::string& reply) {
+			nlohmann::json json;
+
+			json["timestamp"] = CUtils::createTimestamp();
+			json["result"]    = result;
+
+			if (!id.is_null())
+				json["id"] = id;
+			if (!reason.empty())
+				json["reason"] = reason;
+			if (!reply.empty())
+				json["reply"] = reply;
+
+			publishObject(m_conf.getMQTTName(), requestTopic + "/response", "response", json, false, MQTT_QOS::AT_LEAST_ONCE);
+		};
+
+		// The reason and not the request, which could be anything
+		auto refuse = [&](const std::string& reason) {
+			m_counters.m_commandsRefused++;
+			LogWarning("Request over MQTT refused: %s", reason.c_str());
+			answer("refused", reason, "");
+		};
+
+		if (request.m_length > REMOTE_REQUEST_MAX_LENGTH) {
+			refuse("too_long");
+			return;
+		}
+
+		nlohmann::json json = nlohmann::json::parse(request.m_text, nullptr, false);
+		if (json.is_discarded() || !json.is_object()) {
+			refuse("invalid_json");
+			return;
+		}
+
+		// The id is the sender's, to match the answer to the request: a short string or a whole number
+		if (json.contains("id")) {
+			const nlohmann::json& value = json["id"];
+			if ((value.is_string() && value.get<std::string>().length() <= 64U) || value.is_number_integer()) {
+				id = value;
+			} else {
+				refuse("invalid_id");
+				return;
+			}
+		}
+
+		// The broker hands a retained request over at every connect. Never acted on, whatever RetainedCommands says.
+		if (request.m_retained) {
+			refuse("retained");
+			return;
+		}
+
+		if (!json.contains("command") || !json["command"].is_string()) {
+			refuse("no_command");
+			return;
+		}
+
+		std::string text = json["command"].get<std::string>();
+		text.erase(text.find_last_not_of(" \t\r\n") + 1U);
+
+		if (text.length() > REMOTE_COMMAND_MAX_LENGTH) {
+			refuse("too_long");
+			return;
+		}
+
+		if (text.compare(0U, 9U, "Reflector") == 0) {
+			std::string reflector = CM17Utils::reflectorName((text.length() > 10U) ? text.substr(10U) : "");
+			if (reflector.find_first_not_of(' ') != std::string::npos) {
+				if (reflectors.find(reflector) == nullptr) {
+					refuse("unknown_reflector");
+					return;
+				}
+
+				char module = reflector.at(M17_CALLSIGN_LENGTH - 1U);
+				if (module < 'A' || module > 'Z') {
+					refuse("invalid_module");
+					return;
+				}
+			}
+
+			bool held = waitForClear && ((activity.isRunning() && !activity.hasExpired()) || m_status == M17_STATUS::ECHO);
+
+			remoteCommand(text, " over MQTT");
+
+			answer(held ? "held" : "accepted", "", "");
+		} else if (text.compare(0U, 6U, "status") == 0 || text.compare(0U, 4U, "host") == 0) {
+			answer("accepted", "", remoteCommand(text, " over MQTT"));
+		} else {
+			refuse("unknown_command");
+		}
+	};
+#endif
 
 	while (!m_killed) {
 		// At every connect to the broker, which may have restarted and forgotten it, the state again
@@ -1244,6 +1355,13 @@ int CM17Gateway::run()
 
 		MQTTCommand command;
 		while (nextCommand(command)) {
+#if !defined(NO_MQTT)
+			if (command.m_request) {
+				handleRequest(command);
+				continue;
+			}
+#endif
+
 			if (command.m_length > REMOTE_COMMAND_MAX_LENGTH) {
 				// Its length and not its text, which could be anything, of any size
 				LogWarning("Remote command over MQTT refused, it has %u bytes and the most is %u", command.m_length, REMOTE_COMMAND_MAX_LENGTH);
@@ -1644,6 +1762,7 @@ void CM17Gateway::writeStateInfo()
 	features["telemetry"]         = m_conf.getMQTTTelemetry();
 	features["stream_events"]     = m_conf.getMQTTStreamEvents();
 	features["tls"]               = m_conf.getMQTTTLSEnabled();
+	features["command_topic"]     = commandTopic();
 	json["features"] = features;
 
 	publishObject(m_conf.getMQTTName(), "state/info", "info", json, true, MQTT_QOS::AT_LEAST_ONCE);
@@ -1753,13 +1872,14 @@ void CM17Gateway::setHeld(const std::string& command)
 }
 
 // MQTT messages arrive on the MQTT thread, so commands are queued for the main loop
-void CM17Gateway::queueCommand(const unsigned char* command, unsigned int length, bool retained)
+void CM17Gateway::queueCommand(const unsigned char* command, unsigned int length, bool retained, bool request)
 {
 	MQTTCommand entry;
 	entry.m_length   = length;
 	entry.m_retained = retained;
+	entry.m_request  = request;
 	// One that is too long is refused by the main loop, which has no use for its text
-	if (length <= REMOTE_COMMAND_MAX_LENGTH)
+	if (length <= (request ? REMOTE_REQUEST_MAX_LENGTH : REMOTE_COMMAND_MAX_LENGTH))
 		entry.m_text.assign((const char*)command, length);
 
 	std::lock_guard<std::mutex> lock(m_commandMutex);
@@ -1781,5 +1901,31 @@ void CM17Gateway::onCommand(const unsigned char* command, unsigned int length, b
 {
 	// An empty message has no payload at all
 	if (m_gateway != nullptr && (command != nullptr || length == 0U))
-		m_gateway->queueCommand(command, length, retained);
+		m_gateway->queueCommand(command, length, retained, false);
+}
+
+void CM17Gateway::onRequest(const unsigned char* request, unsigned int length, bool retained)
+{
+	if (m_gateway != nullptr && (request != nullptr || length == 0U))
+		m_gateway->queueCommand(request, length, retained, true);
+}
+
+std::string CM17Gateway::commandTopic() const
+{
+	std::string topic = m_conf.getMQTTCommandTopic();
+
+	if (topic.empty() || !m_conf.getRemoteCommandsEnabled())
+		return "";
+
+	// One level under <Name>, and not one of the topics there already
+	if (topic.find_first_of("/+# \t") != std::string::npos)
+		return "";
+
+	const char* TAKEN[] = {"command", "response", "json", "log", "availability", "telemetry", "state", "event"};
+	for (const char* taken : TAKEN) {
+		if (topic == taken)
+			return "";
+	}
+
+	return topic;
 }
