@@ -32,7 +32,7 @@
 #include <unistd.h>
 #endif
 
-CMQTTConnection::CMQTTConnection(const std::string& host, unsigned short port, const std::string& name, const bool authEnabled, const std::string& username, const std::string& password, const std::vector<std::pair<std::string, void (*)(const unsigned char*, unsigned int)>>& subs, unsigned int keepalive, MQTT_QOS qos) :
+CMQTTConnection::CMQTTConnection(const std::string& host, unsigned short port, const std::string& name, const bool authEnabled, const std::string& username, const std::string& password, const std::vector<std::pair<std::string, MQTT_CALLBACK>>& subs, unsigned int keepalive, MQTT_QOS qos) :
 m_host(host),
 m_port(port),
 m_name(name),
@@ -221,7 +221,7 @@ void CMQTTConnection::onConnect(mosquitto* mosq, void* obj, int rc)
 		p->publish(p->m_availTopic.c_str(), p->m_online, true, MQTT_QOS::AT_LEAST_ONCE);
 	}
 
-	for (std::vector<std::pair<std::string, void (*)(const unsigned char*, unsigned int)>>::const_iterator it = p->m_subs.cbegin(); it != p->m_subs.cend(); ++it) {
+	for (std::vector<std::pair<std::string, MQTT_CALLBACK>>::const_iterator it = p->m_subs.cbegin(); it != p->m_subs.cend(); ++it) {
 		std::string topic = (*it).first;
 
 		if (topic.find_first_of('/') == std::string::npos) {
@@ -261,14 +261,14 @@ void CMQTTConnection::onMessage(mosquitto* mosq, void* obj, const mosquitto_mess
 
 	CMQTTConnection* p = static_cast<CMQTTConnection*>(obj);
 
-	for (std::vector<std::pair<std::string, void (*)(const unsigned char*, unsigned int)>>::const_iterator it = p->m_subs.cbegin(); it != p->m_subs.cend(); ++it) {
+	for (std::vector<std::pair<std::string, MQTT_CALLBACK>>::const_iterator it = p->m_subs.cbegin(); it != p->m_subs.cend(); ++it) {
 		std::string topic = (*it).first;
 
 		char topicEx[100U];
 		::sprintf(topicEx, "%s/%s", p->m_name.c_str(), topic.c_str());
 
 		if (::strcmp(topicEx, message->topic) == 0) {
-			(*it).second((unsigned char*)message->payload, message->payloadlen);
+			(*it).second((unsigned char*)message->payload, message->payloadlen, message->retain);
 			break;
 		}
 	}

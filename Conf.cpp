@@ -99,6 +99,7 @@ m_mqttAuthEnabled(false),
 m_mqttUsername(),
 m_mqttPassword(),
 m_mqttName("m17-gateway"),
+m_mqttRetainedCommands(false),
 m_remoteCommandsEnabled(false),
 m_remoteCommandsPort(6076U),
 m_remoteCommandsAddress(),
@@ -316,6 +317,8 @@ bool CConf::read()
 				m_mqttPassword = value;
 			else if (::strcmp(key, "Name") == 0)
 				m_mqttName = value;
+			else if (::strcmp(key, "RetainedCommands") == 0)
+				m_mqttRetainedCommands = ::atoi(value) == 1;
 		} else if (section == SECTION::REMOTE_COMMANDS) {
 			if (::strcmp(key, "Enable") == 0)
 				m_remoteCommandsEnabled = ::atoi(value) == 1;
@@ -616,6 +619,11 @@ std::string CConf::getMQTTPassword() const
 std::string CConf::getMQTTName() const
 {
 	return m_mqttName;
+}
+
+bool CConf::getMQTTRetainedCommands() const
+{
+	return m_mqttRetainedCommands;
 }
 
 std::string CConf::getRemoteCommandsAddress() const

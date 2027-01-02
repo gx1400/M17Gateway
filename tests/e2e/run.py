@@ -947,12 +947,53 @@ class MqttTest(MqttBase):
         self.assertIsNone(self.client.wait_for(lambda t, p, r: t == "m17gw-e2e/response", timeout=1.5))
         self.assertIsNone(self.refl2.wait_conn(timeout=1.0))
 
-    # Arguably a bug: a retained command is acted on each time the gateway connects to the
-    # broker, so it overrides [Network] Startup at every start. m17-gateway ignores retained commands.
-    def test_retained_command_is_acted_on_at_startup(self):
+    # The broker hands a retained command over at every connect, where it would replace
+    # [Network] Startup at every start. It is ignored, as m17-gateway does.
+    def test_retained_command_is_ignored(self):
         self.client.publish("m17gw-e2e/command", "Reflector M17-TWO A", retain=True)
-        self.gateway(startup="M17-M17_C", mqtt_port=self.broker.port)
+        gw = self.mqtt_gateway()
+        self.assertIsNone(self.refl2.wait_conn(timeout=1.5), "the retained command was acted on")
+        self.assertEqual(self.ask("host"), 'm17:"M17-M17_C"')
+        gw.stop()
+        self.assertIn('Remote command "Reflector M17-TWO A" over MQTT ignored, it is a retained one', gw.output())
+
+    # As it was before, with [MQTT] RetainedCommands=1
+    def test_retained_command_is_acted_on_when_asked_for(self):
+        self.client.publish("m17gw-e2e/command", "Reflector M17-TWO A", retain=True)
+        self.gateway(startup="M17-M17_C", mqtt_port=self.broker.port, extra={"MQTT": {"RetainedCommands": 1}})
         self.assertIsNotNone(self.refl2.accept(), "the retained command wasn't acted on")
+
+    # Published with the retain flag while the gateway is connected, a command reaches it as an
+    # ordinary one, and is acted on this once
+    def test_command_retained_while_connected_is_acted_on_once(self):
+        self.mqtt_gateway()
+        self.client.publish("m17gw-e2e/command", "Reflector M17-TWO A", retain=True)
+        self.assertIsNotNone(self.refl2.accept())
+
+    # A command over UDP can't be longer than 99 bytes. One over MQTT that is, is refused.
+    def test_command_of_100_bytes_is_refused(self):
+        gw = self.mqtt_gateway()
+        self.client.publish("m17gw-e2e/command", "Reflector M17-TWO A".ljust(100))
+        self.assertIsNone(self.refl2.wait_conn(timeout=1.5), "acted on")
+        self.assertEqual(self.ask("host"), 'm17:"M17-M17_C"')
+        gw.stop()
+        self.assertIn("Remote command over MQTT refused, it has 100 bytes and the most is 99", gw.output())
+
+    def test_command_of_99_bytes_is_taken(self):
+        self.mqtt_gateway()
+        self.client.publish("m17gw-e2e/command", "Reflector M17-TWO A".ljust(99))
+        self.assertIsNotNone(self.refl2.accept())
+
+    # A huge one costs one short log line, not a dump of it
+    def test_huge_command_is_one_log_line(self):
+        gw = self.mqtt_gateway()
+        before = len(gw.output())
+        self.client.publish("m17gw-e2e/command", "X" * 200000)
+        self.assertEqual(self.ask("status"), "m17:conn")
+        gw.stop()
+        output = gw.output()
+        self.assertIn("Remote command over MQTT refused, it has 200000 bytes and the most is 99", output)
+        self.assertLess(len(output) - before, 2000)
 
     def test_rf_link_and_unlink_say_user(self):
         gw = self.mqtt_gateway()

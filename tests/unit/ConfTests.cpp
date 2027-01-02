@@ -93,6 +93,7 @@ TEST(conf_defaults)
 	CHECK_EQ(conf.getMQTTKeepalive(), 60U);
 	CHECK(!conf.getMQTTAuthEnabled());
 	CHECK_EQ(conf.getMQTTName(), std::string("m17-gateway"));
+	CHECK(!conf.getMQTTRetainedCommands());
 	CHECK_EQ(conf.getGPSDPort(), std::string("2947"));
 }
 
@@ -125,6 +126,19 @@ TEST(conf_mqtt_enable)
 	CConf conf5(on.path());
 	CHECK(conf5.read());
 	CHECK(conf5.getMQTTEnabled());
+}
+
+// Retained commands over MQTT are ignored unless asked for, also with the sample file
+TEST(conf_mqtt_retained_commands)
+{
+	CConf sample(SOURCE_DIR "/M17Gateway.ini");
+	CHECK(sample.read());
+	CHECK(!sample.getMQTTRetainedCommands());
+
+	CTempFile on("[General]\nCallsign=N1ADJ\n\n[MQTT]\nRetainedCommands=1\n");
+	CConf conf(on.path());
+	CHECK(conf.read());
+	CHECK(conf.getMQTTRetainedCommands());
 }
 
 // Without MQTT, APRS goes to this address and port over UDP

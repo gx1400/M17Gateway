@@ -51,6 +51,17 @@ enum class M17_STATUS {
 	ECHO
 };
 
+// A remote command is at most this long: a UDP one is read into a buffer this size, and one over MQTT
+// that is longer is refused
+const unsigned int REMOTE_COMMAND_MAX_LENGTH = 99U;
+
+// A command as it arrived over MQTT. One that is too long is queued without its text.
+struct MQTTCommand {
+	std::string  m_text;
+	unsigned int m_length;
+	bool         m_retained;
+};
+
 class CM17Gateway
 {
 public:
@@ -77,7 +88,7 @@ private:
 	unsigned int     m_probeTries;
 	CTimer           m_probeTimer;
 	std::mutex       m_commandMutex;
-	std::deque<std::string> m_commands;
+	std::deque<MQTTCommand> m_commands;
 
 	void createGPS();
 
@@ -101,9 +112,9 @@ private:
 	// MQTT
 	void writeJSONStatus(const std::string& message);
 	void writeJSONLink(const std::string& action, const std::string& reason);
-	void queueCommand(const std::string& command);
-	bool nextCommand(std::string& command);
-	static void onCommand(const unsigned char* command, unsigned int length);
+	void queueCommand(const unsigned char* command, unsigned int length, bool retained);
+	bool nextCommand(MQTTCommand& command);
+	static void onCommand(const unsigned char* command, unsigned int length, bool retained);
 };
 
 #endif
