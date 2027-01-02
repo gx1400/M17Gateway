@@ -84,7 +84,12 @@ def stream_frame(src, dst, fn, last=False, stream_id=0x1234, payload=None, crc=T
 
 def meta_text(frames):
     """The text sent in the META field of a voice stream's frames. The text comes in up to four
-    13-byte chunks that take turns; the first META byte's low four bits say which chunk it is."""
+    13-byte chunks that take turns; the first META byte's low four bits say which chunk it is.
+    Only the last transmission among the frames is read: an earlier one, such as an announcement
+    that was still being sent, has a text of its own, and the two would be mixed."""
+    if frames:
+        last = frames[-1][4:6]
+        frames = [f for f in frames if f[4:6] == last]
     chunks = {}
     for f in frames:
         control = f[20] & 0x0F
