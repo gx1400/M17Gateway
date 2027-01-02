@@ -47,6 +47,7 @@ public:
 	bool open();
 
 	void linkedTo(const std::string& reflector);
+	void linkingTo(const std::string& reflector);
 	void unlinked();
 
 	bool read(unsigned char* data);
@@ -72,6 +73,7 @@ private:
 	std::vector<const unsigned char*>::const_iterator m_itMeta;
 
 	void createVoice(const std::vector<std::string>& words, const char* text);
+	void addReflector(std::vector<std::string>& words, const std::string& reflector) const;
 	void createFrame(uint16_t id, uint16_t& fn, const unsigned char* audio, unsigned int length, bool end);
 };
 

@@ -36,9 +36,12 @@ public:
 	std::string  getRptAddress() const;
 	unsigned short getRptPort() const;
 	unsigned short getMyPort() const;
+	std::string  getMyAddress() const;
 	bool         getDebug() const;
 	bool         getDaemon() const;
 	std::vector<std::string> getRFDrop() const;
+	bool         getPrefixedCommands() const;
+	bool         getInfoText() const;
 
 	// The Info section
 	unsigned int getRxFrequency() const;
@@ -81,6 +84,7 @@ public:
 	std::string    getNetworkHosts2() const;
 	unsigned int   getNetworkReloadTime() const;
 	unsigned int   getNetworkHangTime() const;
+	unsigned int   getNetworkRelinkAfterDisc() const;
 	std::string    getNetworkStartup() const;
 	bool           getNetworkRevert() const;
 	bool           getNetworkDebug() const;
@@ -97,6 +101,8 @@ public:
 	// The Remote Commands section
 	bool           getRemoteCommandsEnabled() const;
 	unsigned short getRemoteCommandsPort() const;
+	std::string    getRemoteCommandsAddress() const;
+	bool           getRemoteCommandsWaitForClear() const;
 
 private:
 	std::string  m_file;
@@ -105,9 +111,12 @@ private:
 	std::string  m_rptAddress;
 	unsigned short m_rptPort;
 	unsigned short m_myPort;
+	std::string  m_myAddress;
 	bool         m_debug;
 	bool         m_daemon;
 	std::vector<std::string> m_rfDrop;
+	bool         m_prefixedCommands;
+	bool         m_infoText;
 
 	unsigned int m_rxFrequency;
 	unsigned int m_txFrequency;
@@ -144,6 +153,7 @@ private:
 	std::string    m_networkHosts2;
 	unsigned int   m_networkReloadTime;
 	unsigned int   m_networkHangTime;
+	unsigned int   m_networkRelinkAfterDisc;
 	std::string    m_networkStartup;
 	bool           m_networkRevert;
 	bool           m_networkDebug;
@@ -158,6 +168,8 @@ private:
 
 	bool           m_remoteCommandsEnabled;
 	unsigned short m_remoteCommandsPort;
+	std::string    m_remoteCommandsAddress;
+	bool           m_remoteCommandsWaitForClear;
 };
 
 #endif

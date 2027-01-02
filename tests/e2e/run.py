@@ -17,16 +17,19 @@ They pin what the gateway does today, so a later change shows which behaviour it
     python3 tests/e2e/run.py ./M17Gateway [unittest arguments, e.g. -k echo]
 """
 
+import json
 import os
 import signal
+import socket
 import sys
+import threading
 import time
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from fakes import (FakeReflector, Gateway, decode_callsign, encode_callsign, frame_fields,  # noqa: E402
-                   packet, stream_frame)
+from fakes import (Broker, FakeReflector, Gateway, MqttClient, decode_callsign, encode_callsign,  # noqa: E402
+                   find_broker, frame_fields, meta_text, packet, packet_text, stream_frame)
 
 BINARY = None
 SOURCE_DIR = None
@@ -109,14 +112,22 @@ class StartupTest(GatewayTest):
         self.assertEqual(gw.command("host"), 'm17:"NONE"')
         self.assertIsNone(self.refl.recv(0.5))
 
-    # Current behaviour, parity requirement 15: an unknown startup reflector is dropped without a
-    # word, and the gateway runs unlinked
+    # An unknown startup reflector is logged, and the gateway runs unlinked, as before
     def test_unknown_startup_reflector_runs_unlinked(self):
         gw = self.gateway(startup="M17-XXX_C")
         self.assertIsNone(self.refl.recv(1.0))
         self.assertEqual(gw.command("status"), "m17:disc")
         self.assertEqual(gw.command("host"), 'm17:"NONE"')
         self.assertIsNone(gw.proc.poll(), "the gateway exited")
+        gw.stop()
+        self.assertIn("M17-XXX C isn't in the hosts files", gw.output())
+
+    def test_startup_reflector_without_a_module_is_logged(self):
+        gw = self.gateway(startup="M17-M17_1")
+        self.assertIsNone(self.refl.recv(1.0))
+        self.assertEqual(gw.command("status"), "m17:disc")
+        gw.stop()
+        self.assertIn("has no module", gw.output())
 
     def test_conn_is_resent_until_answered(self):
         self.gateway(startup="M17-M17_C")
@@ -132,12 +143,77 @@ class StartupTest(GatewayTest):
         self.assertIsNone(self.refl.recv_until(lambda d: d[:4] == b"CONN", timeout=4.0))
         self.assertEqual(gw.command("status"), "m17:disc")
 
+    # A reflector whose ACKN is lost on the way, but which PINGs the client it has added
+    def test_lost_ackn_is_recovered_by_a_ping(self):
+        gw = self.gateway(startup="M17-M17_C")
+        self.assertIsNotNone(self.refl.wait_conn())
+        self.refl.send(self.refl.control("PING"))
+        self.assertIsNotNone(self.refl.recv_until(lambda d: d[:4] == b"PONG"))
+        time.sleep(0.3)
+        self.assertEqual(gw.command("status"), "m17:conn")
+        self.assertIsNone(self.refl.recv_until(lambda d: d[:4] == b"CONN", timeout=3.5), "CONN sent again")
+        gw.stop()
+        self.assertIn("ACKN was lost", gw.output())
+
     def test_ping_gets_pong(self):
         self.linked_gateway()
         self.refl.send(self.refl.control("PING"))
         pong = self.refl.recv_until(lambda d: d[:4] == b"PONG")
         self.assertIsNotNone(pong)
         self.assertEqual(decode_callsign(pong[4:10]), LINK_CALLSIGN)
+
+    # Unchanged by default: a DISC from the reflector leaves the gateway unlinked
+    def test_disc_from_reflector_stays_unlinked_by_default(self):
+        gw = self.linked_gateway()
+        self.refl.send(b"DISC")
+        self.assertIsNone(self.refl.recv_until(lambda d: d[:4] == b"CONN", timeout=4.0))
+        self.assertEqual(gw.command("status"), "m17:disc")
+
+    def test_relink_after_disc(self):
+        gw = self.linked_gateway(extra={"Network": {"RelinkAfterDisc": 2}})
+        self.refl.send(b"DISC")
+        start = time.monotonic()
+        conn = self.refl.wait_conn(timeout=5.0)
+        self.assertIsNotNone(conn, "no CONN after the DISC")
+        self.assertGreater(time.monotonic() - start, 1.5)
+        self.assertEqual(conn[10:11], b"C")
+        self.refl.send(b"ACKN")
+        time.sleep(0.3)
+        self.assertEqual(gw.command("status"), "m17:conn")
+
+    def test_no_relink_after_disc_if_the_link_was_dropped(self):
+        gw = self.linked_gateway(extra={"Network": {"RelinkAfterDisc": 2}})
+        self.refl.send(b"DISC")
+        time.sleep(0.5)
+        gw.command("Reflector", reply=False)
+        self.assertIsNone(self.refl.recv_until(lambda d: d[:4] == b"CONN", timeout=3.5))
+
+    def test_no_relink_after_disc_if_linked_elsewhere(self):
+        gw = self.linked_gateway(extra={"Network": {"RelinkAfterDisc": 2}})
+        self.refl.send(b"DISC")
+        time.sleep(0.5)
+        gw.command("Reflector M17-TWO A", reply=False)
+        self.assertIsNotNone(self.refl2.accept())
+        self.assertIsNone(self.refl.recv_until(lambda d: d[:4] == b"CONN", timeout=3.5))
+
+    # UNLINK from a radio during the wait means stay unlinked
+    def test_no_relink_after_disc_if_a_radio_sends_unlink(self):
+        gw = self.linked_gateway(extra={"Network": {"RelinkAfterDisc": 2}})
+        self.refl.send(b"DISC")
+        time.sleep(0.5)
+        gw.mmdvm.transmit("N1ADJ", "UNLINK", frames=3, stream_id=0x5555)
+        self.assertIsNone(self.refl.recv_until(lambda d: d[:4] == b"CONN", timeout=3.5))
+
+    # The wait ending while the echo is in use only delays the link
+    def test_relink_after_disc_waits_for_the_echo(self):
+        gw = self.linked_gateway(extra={"Network": {"RelinkAfterDisc": 2}})
+        self.refl.send(b"DISC")
+        time.sleep(1.2)
+        # Two seconds to ECHO, which are then played back: the wait ends in the middle
+        gw.mmdvm.transmit("N1ADJ", "ECHO", frames=50, stream_id=0x4444)
+        conn = self.refl.wait_conn(timeout=12.0)
+        self.assertIsNotNone(conn, "no CONN once the echo had finished")
+        self.assertEqual(conn[10:11], b"C")
 
     def test_stop_sends_disc(self):
         gw = self.linked_gateway()
@@ -147,6 +223,49 @@ class StartupTest(GatewayTest):
     def test_pings_mmdvm(self):
         gw = self.gateway()
         self.assertIsNotNone(gw.mmdvm.recv_until(lambda d: d[:4] == b"PING", timeout=7.0))
+
+
+def udp_listen_addresses(port):
+    """The local addresses of UDP sockets bound to the port, from /proc/net/udp and udp6."""
+    found = set()
+    for name, width in (("/proc/net/udp", 8), ("/proc/net/udp6", 32)):
+        try:
+            with open(name) as f:
+                next(f)
+                for line in f:
+                    local = line.split()[1]
+                    addr, p = local.split(":")
+                    if int(p, 16) == port:
+                        found.add(addr if width == 32 else socket.inet_ntoa(bytes.fromhex(addr)[::-1]))
+        except FileNotFoundError:
+            pass
+    return found
+
+
+class ListenAddressTest(GatewayTest):
+    """[General] LocalAddress and [Remote Commands] Address: unset, every interface as before."""
+
+    def test_default_is_every_interface(self):
+        gw = self.gateway()
+        self.assertEqual(udp_listen_addresses(gw.remote_port), {"0.0.0.0"})
+        self.assertEqual(udp_listen_addresses(gw.gateway_port), {"0.0.0.0"})
+
+    def test_remote_commands_on_loopback(self):
+        gw = self.gateway(extra={"Remote Commands": {"Address": "127.0.0.1"}})
+        self.assertEqual(udp_listen_addresses(gw.remote_port), {"127.0.0.1"})
+        self.assertEqual(gw.command("status"), "m17:disc")
+
+    def test_mmdvm_port_on_loopback(self):
+        gw = self.linked_gateway(extra={"General": {"LocalAddress": "127.0.0.1"}})
+        self.assertEqual(udp_listen_addresses(gw.gateway_port), {"127.0.0.1"})
+        gw.mmdvm.transmit("N1ADJ", "ALL      ", frames=2)
+        self.assertEqual(len(self.refl.collect(1.0, is_stream)), 2)
+
+    def test_bad_remote_address_leaves_the_gateway_running(self):
+        gw = self.gateway(extra={"Remote Commands": {"Address": "192.0.2.1"}})
+        self.assertIsNone(gw.command("status", timeout=0.5))
+        self.assertIsNone(gw.proc.poll(), "the gateway exited")
+        self.assertIn("Cannot bind", gw.output())
 
 
 class RemoteCommandTest(GatewayTest):
@@ -204,9 +323,89 @@ class RemoteCommandTest(GatewayTest):
         self.assertIsNone(gw.command("bogus", timeout=0.5))
         self.assertIsNone(gw.proc.poll())
 
+    # A datagram longer than the command buffer is cut short, not written past its end
+    def test_long_datagram_is_safe(self):
+        gw = self.linked_gateway()
+        for size in (99, 100, 101, 200, 250, 1400):
+            gw.command("X" * size, reply=False)
+        time.sleep(0.3)
+        self.assertIsNone(gw.proc.poll(), "the gateway exited")
+        self.assertEqual(gw.command("status"), "m17:conn")
+
     def test_remote_commands_off(self):
         gw = self.gateway(remote=False)
         self.assertIsNone(gw.command("status", timeout=0.5))
+
+
+class WaitForClearTest(GatewayTest):
+    """[Remote Commands] WaitForClear=1 holds a link change while the channel is busy."""
+
+    def stream_from_reflector(self, seconds, stream_id=0x3333):
+        """Voice from the reflector for the time, in a background thread; the thread."""
+        def run():
+            frames = int(seconds / 0.04)
+            for fn in range(frames):
+                self.refl.send(stream_frame("G4KLX", "M17-M17 C", fn, last=(fn == frames - 1), stream_id=stream_id))
+                time.sleep(0.04)
+        t = threading.Thread(target=run)
+        t.start()
+        return t
+
+    def test_default_acts_at_once(self):
+        gw = self.linked_gateway()
+        t = self.stream_from_reflector(3.0)
+        time.sleep(0.5)
+        start = time.monotonic()
+        gw.command("Reflector M17-TWO A", reply=False)
+        self.assertIsNotNone(self.refl2.wait_conn(timeout=2.0))
+        self.assertLess(time.monotonic() - start, 1.0)
+        t.join()
+
+    def test_held_while_a_stream_is_relayed(self):
+        gw = self.linked_gateway(extra={"Remote Commands": {"WaitForClear": 1}})
+        t = self.stream_from_reflector(3.0)
+        time.sleep(0.5)
+        gw.command("Reflector M17-TWO A", reply=False)
+        # status and host still answer at once, and the link hasn't changed yet
+        self.assertEqual(gw.command("host"), 'm17:"M17-M17_C"')
+        self.assertIsNone(self.refl2.wait_conn(timeout=2.0), "linked during the stream")
+        t.join()
+        end = time.monotonic()
+        self.assertIsNotNone(self.refl2.wait_conn(timeout=4.0), "not linked after the stream")
+        self.assertLess(time.monotonic() - end, 3.5)
+
+    def test_held_while_a_local_radio_transmits(self):
+        gw = self.linked_gateway(extra={"Remote Commands": {"WaitForClear": 1}})
+        def rf():
+            gw.mmdvm.transmit("N1ADJ", "ALL      ", frames=60)
+        t = threading.Thread(target=rf)
+        t.start()
+        time.sleep(0.5)
+        gw.command("Reflector M17-TWO A", reply=False)
+        self.assertIsNone(self.refl2.wait_conn(timeout=1.5), "linked while the radio was transmitting")
+        t.join()
+        self.assertIsNotNone(self.refl2.wait_conn(timeout=4.0))
+
+    def test_the_latest_held_command_wins(self):
+        gw = self.linked_gateway(extra={"Remote Commands": {"WaitForClear": 1}})
+        t = self.stream_from_reflector(2.5)
+        time.sleep(0.5)
+        gw.command("Reflector M17-TWO A", reply=False)
+        time.sleep(0.2)
+        gw.command("Reflector M17-TWO B", reply=False)
+        t.join()
+        conn = self.refl2.wait_conn(timeout=4.0)
+        self.assertIsNotNone(conn)
+        self.assertEqual(conn[10:11], b"B")
+        self.assertIsNone(self.refl2.recv_until(lambda d: d[:4] == b"CONN" and d[10:11] == b"A", timeout=1.0))
+
+    def test_acts_at_once_when_the_channel_is_clear(self):
+        gw = self.linked_gateway(extra={"Remote Commands": {"WaitForClear": 1}})
+        time.sleep(1.2)
+        start = time.monotonic()
+        gw.command("Reflector M17-TWO A", reply=False)
+        self.assertIsNotNone(self.refl2.wait_conn(timeout=2.0))
+        self.assertLess(time.monotonic() - start, 1.0)
 
 
 class StreamTest(GatewayTest):
@@ -292,10 +491,35 @@ class EchoTest(GatewayTest):
         self.assertEqual(back, sent)
         self.assertEqual(self.refl.collect(0.2, is_user_packet), [])
 
-    # Only the bare forms are commands today (parity requirement 10 adds /ECHO and #ECHO)
+    # By default only the bare forms are commands; the prefixed ones go to the reflector
     def test_hash_echo_is_forwarded(self):
         gw = self.linked_gateway()
         gw.mmdvm.transmit("N1ADJ", "#ECHO", frames=2)
+        self.assertEqual(len(self.refl.collect(1.0, is_stream)), 2)
+
+
+    def test_prefixed_echo_when_enabled(self):
+        gw = self.linked_gateway(extra={"General": {"PrefixedCommands": 1}})
+        for dst in ("/ECHO", "#ECHO"):
+            gw.mmdvm.transmit("N1ADJ", dst, frames=3, stream_id=0x2000 + len(dst))
+            self.assertEqual(len(gw.mmdvm.collect(4.0, is_stream)), 3, f"{dst} not echoed")
+            self.assertEqual(self.refl.collect(0.2, is_stream), [], f"{dst} reached the reflector")
+
+    def test_bare_echo_still_works_with_prefixes(self):
+        gw = self.gateway(extra={"General": {"PrefixedCommands": 1}})
+        gw.mmdvm.transmit("N1ADJ", "ECHO", frames=3)
+        self.assertEqual(len(gw.mmdvm.collect(4.0, is_stream)), 3)
+
+    def test_prefixed_echo_packet_when_enabled(self):
+        gw = self.linked_gateway(extra={"General": {"PrefixedCommands": 1}})
+        sent = packet("N1ADJ", "#ECHO", "hello")
+        gw.mmdvm.send_packet(sent)
+        self.assertEqual(gw.mmdvm.recv_until(is_packet, timeout=3.0), sent)
+        self.assertEqual(self.refl.collect(0.2, is_user_packet), [])
+
+    def test_other_hash_destinations_still_forwarded(self):
+        gw = self.linked_gateway(extra={"General": {"PrefixedCommands": 1}})
+        gw.mmdvm.transmit("N1ADJ", "#ECHOX", frames=2)
         self.assertEqual(len(self.refl.collect(1.0, is_stream)), 2)
 
 
@@ -323,6 +547,57 @@ class PacketTest(GatewayTest):
         self.assertEqual(self.refl.collect(0.5, is_user_packet), [])
 
 
+class InfoTextTest(GatewayTest):
+    """[General] InfoText=1: a text message to INFO is answered with the link state."""
+
+    def ask(self, gw):
+        gw.mmdvm.send_packet(packet("NZ0P", "INFO", "?"))
+        reply = gw.mmdvm.recv_until(is_packet, timeout=3.0)
+        self.assertIsNotNone(reply, "no reply to INFO")
+        fields = packet_text(reply)
+        self.assertTrue(fields["crc_ok"])
+        self.assertEqual(fields["dst"], "NZ0P")
+        self.assertEqual(fields["src"], "N1ADJ   H")
+        return fields["text"]
+
+    def test_linked(self):
+        gw = self.linked_gateway(extra={"General": {"InfoText": 1}})
+        self.assertEqual(self.ask(gw), "N1ADJ H is linked to M17-M17 C")
+        self.assertEqual(self.refl.collect(0.3, is_user_packet), [])
+
+    def test_not_linked(self):
+        gw = self.gateway(extra={"General": {"InfoText": 1}})
+        self.assertEqual(self.ask(gw), "N1ADJ H is not linked to a reflector")
+
+    def test_linking(self):
+        gw = self.gateway(startup="M17-M17_C", extra={"General": {"InfoText": 1}})
+        self.assertIsNotNone(self.refl.wait_conn())
+        self.assertEqual(self.ask(gw), "N1ADJ H is not linked; trying to link to M17-M17 C")
+
+    def test_refused(self):
+        gw = self.gateway(startup="M17-M17_C", extra={"General": {"InfoText": 1}})
+        self.assertIsNotNone(self.refl.wait_conn())
+        self.refl.send(b"NACK")
+        time.sleep(0.3)
+        self.assertEqual(self.ask(gw), "N1ADJ H is not linked; M17-M17 C refused the link")
+
+    # With PrefixedCommands too, a text message to /INFO or #INFO is answered the same way
+    def test_prefixed_info_text(self):
+        gw = self.linked_gateway(extra={"General": {"InfoText": 1, "PrefixedCommands": 1}})
+        gw.mmdvm.send_packet(packet("NZ0P", "#INFO", "?"))
+        reply = gw.mmdvm.recv_until(is_packet, timeout=3.0)
+        self.assertIsNotNone(reply, "no reply to #INFO")
+        self.assertEqual(packet_text(reply)["text"], "N1ADJ H is linked to M17-M17 C")
+
+    # Unchanged by default: a packet to INFO goes to the reflector
+    def test_off_by_default(self):
+        gw = self.linked_gateway()
+        sent = packet("NZ0P", "INFO", "?")
+        gw.mmdvm.send_packet(sent)
+        self.assertEqual(self.refl.recv_until(is_user_packet), sent)
+        self.assertIsNone(gw.mmdvm.recv_until(is_packet, timeout=1.5))
+
+
 class RFCommandTest(GatewayTest):
     def test_rf_link_command(self):
         gw = self.gateway()
@@ -343,6 +618,16 @@ class RFCommandTest(GatewayTest):
         gw.mmdvm.transmit("N1ADJ", "M17-M17 C", frames=2)
         self.assertEqual(len(self.refl.collect(1.0, is_stream)), 2)
         self.assertIsNone(self.refl.recv_until(lambda d: d[:4] in (b"CONN", b"DISC"), timeout=0.5))
+
+    def test_prefixed_info_when_enabled(self):
+        gw = self.linked_gateway(extra={"General": {"PrefixedCommands": 1}})
+        gw.mmdvm.transmit("N1ADJ", "/INFO", frames=2)
+        self.assertEqual(self.refl.collect(0.6, is_stream), [])
+
+    def test_prefixed_info_forwarded_by_default(self):
+        gw = self.linked_gateway()
+        gw.mmdvm.transmit("N1ADJ", "/INFO", frames=2)
+        self.assertEqual(len(self.refl.collect(1.0, is_stream)), 2)
 
     def test_info_is_not_forwarded(self):
         gw = self.linked_gateway()
@@ -367,6 +652,41 @@ class VoiceTest(GatewayTest):
         self.assertEqual(len(last), 1, f"{len(frames)} frames, {len(last)} marked last")
         self.assertIs(frames[-1], last[0])
 
+    def test_info_text_when_linked(self):
+        gw = self.linked_gateway(voice=True, audio_dir=self.audio())
+        gw.mmdvm.collect(4.0, is_stream)
+        gw.mmdvm.transmit("N1ADJ", "INFO", frames=2)
+        self.assertIn("Linked to M17-M17 C", meta_text(gw.mmdvm.collect(12.0, is_stream)))
+
+    # While the reflector hasn't answered, INFO says "linking", not "linked"
+    def test_info_while_linking_says_linking(self):
+        gw = self.gateway(startup="M17-M17_C", voice=True, audio_dir=self.audio())
+        self.assertIsNotNone(self.refl.wait_conn())
+        gw.mmdvm.collect(4.0, is_stream)
+        gw.mmdvm.transmit("N1ADJ", "INFO", frames=2)
+        frames = gw.mmdvm.collect(12.0, is_stream)
+        self.assertGreater(len(frames), 10)
+        self.assertIn("Linking to M17-M17 C", meta_text(frames))
+
+        # Once linked, INFO says linked again
+        self.refl.send(b"ACKN")
+        self.refl.answer_probe()
+        gw.mmdvm.transmit("N1ADJ", "INFO", frames=2, stream_id=0x2222)
+        self.assertIn("Linked to M17-M17 C", meta_text(gw.mmdvm.collect(12.0, is_stream)))
+
+    # Linking again after a DISC is announced, and INFO says "linked" afterwards, not the
+    # "not linked" that was said at the DISC
+    def test_relink_after_disc_is_spoken_and_info_says_linked(self):
+        gw = self.linked_gateway(voice=True, audio_dir=self.audio(), extra={"Network": {"RelinkAfterDisc": 2}})
+        gw.mmdvm.collect(4.0, is_stream)
+        self.refl.send(b"DISC")
+        self.assertIsNotNone(self.refl.wait_conn(timeout=6.0), "no CONN after the DISC")
+        self.refl.send(b"ACKN")
+        self.refl.answer_probe()
+        self.assertIn("Linked to M17-M17 C", meta_text(gw.mmdvm.collect(8.0, is_stream)))
+        gw.mmdvm.transmit("N1ADJ", "INFO", frames=2, stream_id=0x3333)
+        self.assertIn("Linked to M17-M17 C", meta_text(gw.mmdvm.collect(12.0, is_stream)))
+
     def test_no_voice_when_disabled(self):
         gw = self.linked_gateway(voice=False)
         gw.mmdvm.transmit("N1ADJ", "INFO", frames=2)
@@ -380,11 +700,253 @@ class RevertTest(GatewayTest):
         self.assertIsNotNone(self.refl2.accept())
         self.assertIsNotNone(self.refl.wait_conn(timeout=6.0), "no return to the startup reflector")
 
+    # A startup reflector with no module isn't linked to at startup, so Revert doesn't link to it
+    # later either: with no startup reflector, Revert unlinks after the hang time
+    def test_no_revert_to_a_startup_reflector_without_a_module(self):
+        gw = self.gateway(startup="M17-M17", revert=True, hang_time=2)
+        gw.command("Reflector M17-TWO A", reply=False)
+        self.assertIsNotNone(self.refl2.accept())
+        self.assertIsNone(self.refl.wait_conn(timeout=4.0))
+        self.assertIsNotNone(self.refl2.recv_until(lambda d: d[:4] == b"DISC", timeout=2.0))
+
     def test_no_revert_when_off(self):
         gw = self.linked_gateway(revert=False, hang_time=2)
         gw.command("Reflector M17-TWO A", reply=False)
         self.assertIsNotNone(self.refl2.accept())
         self.assertIsNone(self.refl.wait_conn(timeout=4.0))
+
+
+class MqttTest(GatewayTest):
+    """The gateway with a real mosquitto broker: <Name>/json, <Name>/log, and the remote commands
+    on <Name>/command answered on <Name>/response. Needs the mosquitto broker installed; set
+    E2E_REQUIRE_MQTT=1 to fail instead of skipping without it."""
+
+    def setUp(self):
+        if find_broker() is None:
+            if os.environ.get("E2E_REQUIRE_MQTT"):
+                self.fail("the mosquitto broker isn't installed")
+            self.skipTest("the mosquitto broker isn't installed")
+        super().setUp()
+        self.broker = Broker()
+        self.addCleanup(self.broker.close)
+        self.client = MqttClient(self.broker.port)
+        self.addCleanup(self.client.close)
+        self.client.subscribe("m17gw-e2e/#")
+
+    def mqtt_gateway(self, linked=True, **kw):
+        """A gateway on the test's broker, linked to M17-M17 C unless told otherwise. The reflector
+        answers only once the gateway answers commands over MQTT, so nothing about the link is
+        published before the gateway has connected to the broker."""
+        kw.setdefault("mqtt_port", self.broker.port)
+        if not linked:
+            gw = self.gateway(**kw)
+            self.assertEqual(self.ask("status"), "m17:disc")
+            return gw
+        gw = self.gateway(startup="M17-M17_C", **kw)
+        self.assertIsNotNone(self.refl.wait_conn(), "no CONN at startup")
+        self.assertEqual(self.ask("status"), "m17:disc")
+        self.refl.send(b"ACKN")
+        self.assertIsNotNone(self.refl.answer_probe(), "no PARROT probe after linking")
+        self.assertIsNotNone(self.link(action="linking", reason="established"), "no link message on <Name>/json")
+        return gw
+
+    def ask(self, command, timeout=5.0, clear=True):
+        """A remote command over MQTT; its answer, or None. Asked again until answered, as the
+        gateway may not have subscribed yet."""
+        if clear:
+            self.client.messages.clear()
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            self.client.publish("m17gw-e2e/command", command)
+            answer = self.client.wait_for(lambda t, p, r: t == "m17gw-e2e/response", timeout=1.0)
+            if answer is not None:
+                return answer[1].decode()
+        return None
+
+    def link(self, **want):
+        """The next link message with these values."""
+        return self.client.wait_json("m17gw-e2e/json", "link",
+                                     lambda v: all(v.get(k) == x for k, x in want.items()))
+
+    def test_link_message_when_linked(self):
+        self.gateway(startup="M17-M17_C", mqtt_port=self.broker.port)
+        self.assertIsNotNone(self.refl.wait_conn())
+        self.assertEqual(self.ask("status"), "m17:disc")
+        self.refl.send(b"ACKN")
+        link = self.link(action="linking", reason="established")
+        self.assertIsNotNone(link, "no link message for the link made at startup")
+        self.assertEqual(link["reflector"], "M17-M17")
+        self.assertEqual(link["module"], "C")
+        self.assertEqual(link["protocol"], "m17")
+        self.assertIn("timestamp", link)
+
+    def test_link_message_is_retained(self):
+        self.mqtt_gateway()
+        late = MqttClient(self.broker.port, "m17gw-e2e-late")
+        self.addCleanup(late.close)
+        late.subscribe("m17gw-e2e/json")
+        message = late.wait_for(lambda t, p, r: t == "m17gw-e2e/json")
+        self.assertIsNotNone(message, "a late subscriber got no link message")
+        self.assertTrue(message[2], "not marked as retained")
+        link = json.loads(message[1])["link"]
+        self.assertEqual((link["action"], link["reason"], link["reflector"]), ("linking", "established", "M17-M17"))
+
+    def test_status_and_host(self):
+        self.mqtt_gateway()
+        self.assertEqual(self.ask("status"), "m17:conn")
+        self.assertEqual(self.ask("host"), 'm17:"M17-M17_C"')
+
+    def test_status_and_host_without_a_reflector(self):
+        self.mqtt_gateway(linked=False)
+        self.assertEqual(self.ask("status"), "m17:disc")
+        self.assertEqual(self.ask("host"), 'm17:"NONE"')
+
+    def test_reflector_command_links_and_says_so(self):
+        gw = self.mqtt_gateway()
+        self.client.messages.clear()
+        self.client.publish("m17gw-e2e/command", "Reflector M17-TWO A")
+        self.assertIsNotNone(self.refl.recv_until(lambda d: d[:4] == b"DISC"), "no DISC to the old reflector")
+        conn = self.refl2.accept()
+        self.assertIsNotNone(conn, "no CONN to the new reflector")
+        self.assertEqual(conn[10:11], b"A")
+        link = self.link(action="linking", reason="remote")
+        self.assertIsNotNone(link)
+        self.assertEqual((link["reflector"], link["module"]), ("M17-TWO", "A"))
+        self.assertIsNotNone(self.link(action="linking", reason="established", reflector="M17-TWO"))
+        gw.stop()
+        self.assertIn("by remote command over MQTT", gw.output())
+
+    def test_reflector_command_has_no_answer(self):
+        self.mqtt_gateway()
+        self.client.messages.clear()
+        self.client.publish("m17gw-e2e/command", "Reflector M17-TWO A")
+        self.assertIsNotNone(self.refl2.accept())
+        self.assertIsNone(self.client.wait_for(lambda t, p, r: t == "m17gw-e2e/response", timeout=1.0))
+
+    def test_empty_reflector_command_unlinks(self):
+        self.mqtt_gateway()
+        self.client.messages.clear()
+        self.client.publish("m17gw-e2e/command", "Reflector")
+        self.assertIsNotNone(self.refl.recv_until(lambda d: d[:4] == b"DISC"))
+        link = self.link(action="unlinked", reason="remote")
+        self.assertIsNotNone(link)
+        self.assertNotIn("reflector", link)
+        self.assertEqual(self.ask("status"), "m17:disc")
+
+    def test_commands_work_over_udp_too(self):
+        gw = self.mqtt_gateway()
+        self.assertEqual(gw.command("status"), "m17:conn")
+        self.client.messages.clear()
+        gw.command("Reflector M17-TWO A", reply=False)
+        self.assertIsNotNone(self.refl2.accept())
+        self.assertIsNotNone(self.link(action="linking", reason="remote", reflector="M17-TWO"))
+
+    def test_no_commands_when_remote_commands_are_off(self):
+        self.gateway(startup="M17-M17_C", mqtt_port=self.broker.port, remote=False)
+        self.assertIsNotNone(self.refl.wait_conn())
+        time.sleep(1.0)  # for the gateway to connect to the broker
+        self.refl.send(b"ACKN")
+        self.assertIsNotNone(self.link(action="linking", reason="established"))
+        self.client.publish("m17gw-e2e/command", "status")
+        self.client.publish("m17gw-e2e/command", "Reflector M17-TWO A")
+        self.assertIsNone(self.client.wait_for(lambda t, p, r: t == "m17gw-e2e/response", timeout=1.5))
+        self.assertIsNone(self.refl2.wait_conn(timeout=1.0))
+
+    # Arguably a bug: a retained command is acted on each time the gateway connects to the
+    # broker, so it overrides [Network] Startup at every start. m17-gateway ignores retained commands.
+    def test_retained_command_is_acted_on_at_startup(self):
+        self.client.publish("m17gw-e2e/command", "Reflector M17-TWO A", retain=True)
+        self.gateway(startup="M17-M17_C", mqtt_port=self.broker.port)
+        self.assertIsNotNone(self.refl2.accept(), "the retained command wasn't acted on")
+
+    def test_rf_link_and_unlink_say_user(self):
+        gw = self.mqtt_gateway()
+        self.client.messages.clear()
+        gw.mmdvm.transmit("N1ADJ", "M17-TWO A", frames=3)
+        self.assertIsNotNone(self.refl2.accept())
+        self.assertIsNotNone(self.link(action="linking", reason="user", reflector="M17-TWO"))
+        self.assertIsNotNone(self.link(action="linking", reason="established", reflector="M17-TWO"))
+        gw.mmdvm.transmit("N1ADJ", "UNLINK", frames=3, stream_id=0x2222)
+        self.assertIsNotNone(self.link(action="unlinked", reason="user"))
+
+    def test_nack_says_rejected(self):
+        self.gateway(startup="M17-M17_C", mqtt_port=self.broker.port)
+        self.assertIsNotNone(self.refl.wait_conn())
+        self.assertEqual(self.ask("status"), "m17:disc")
+        self.refl.send(b"NACK")
+        self.assertIsNotNone(self.link(action="failed", reason="rejected"))
+
+    def test_disc_says_failed(self):
+        self.mqtt_gateway()
+        self.client.messages.clear()
+        self.refl.send(b"DISC")
+        link = self.link(action="failed")
+        self.assertIsNotNone(link)
+        self.assertNotIn("reason", link)
+
+    def test_relink_after_disc_says_relinking(self):
+        self.mqtt_gateway(extra={"Network": {"RelinkAfterDisc": 2}})
+        self.client.messages.clear()
+        self.refl.send(b"DISC")
+        self.assertIsNotNone(self.link(action="failed"))
+        link = self.link(action="relinking")
+        self.assertIsNotNone(link, "no link message for linking again")
+        self.assertEqual((link["reflector"], link["module"]), ("M17-M17", "C"))
+        self.assertIsNotNone(self.refl.accept())
+        self.assertIsNotNone(self.link(action="linking", reason="established"))
+
+    def test_revert_says_timer(self):
+        gw = self.mqtt_gateway(revert=True, hang_time=2)
+        self.client.messages.clear()
+        gw.command("Reflector M17-TWO A", reply=False)
+        self.assertIsNotNone(self.refl2.accept())
+        self.assertIsNotNone(self.link(action="linking", reason="timer", reflector="M17-M17"), "no link message for the revert")
+
+    def test_stop_says_unlinked_and_stopping(self):
+        gw = self.mqtt_gateway()
+        self.client.messages.clear()
+        gw.stop()
+        self.assertIsNotNone(self.link(action="unlinked", reason="shutdown"))
+        status = self.client.wait_json("m17gw-e2e/json", "status")
+        self.assertIsNotNone(status)
+        self.assertEqual(status["message"], "M17Gateway is stopping")
+
+    def test_log_lines_with_mqtt_level(self):
+        gw = self.mqtt_gateway(extra={"Log": {"MQTTLevel": 1}})
+        self.client.messages.clear()
+        gw.command("Reflector M17-TWO A", reply=False)
+        line = self.client.wait_for(lambda t, p, r: t == "m17gw-e2e/log" and b"Switched to reflector M17-TWO" in p)
+        self.assertIsNotNone(line, "the log line didn't arrive on <Name>/log")
+
+    def test_no_log_lines_by_default(self):
+        gw = self.mqtt_gateway()
+        self.client.messages.clear()
+        gw.command("Reflector M17-TWO A", reply=False)
+        self.assertIsNotNone(self.refl2.accept())
+        self.assertIsNone(self.client.wait_for(lambda t, p, r: t == "m17gw-e2e/log", timeout=1.0))
+
+    # WaitForClear holds a Reflector command over MQTT as it does one over UDP
+    def test_wait_for_clear_holds_a_command_over_mqtt(self):
+        gw = self.mqtt_gateway(extra={"Remote Commands": {"WaitForClear": 1}})
+        sender = threading.Thread(target=gw.mmdvm.transmit, args=("N1ADJ", "ALL"), kwargs={"frames": 50})
+        sender.start()
+        time.sleep(0.5)
+        self.client.publish("m17gw-e2e/command", "Reflector M17-TWO A")
+        self.assertIsNone(self.refl2.wait_conn(timeout=1.0), "acted on during the transmission")
+        sender.join()
+        self.assertIsNotNone(self.refl2.accept(timeout=4.0), "not acted on after the transmission")
+        gw.stop()
+        self.assertIn('"Reflector M17-TWO A" over MQTT held until the channel is clear', gw.output())
+        self.assertIn("by remote command over MQTT", gw.output())
+
+    def test_without_wait_for_clear_a_command_over_mqtt_acts_at_once(self):
+        gw = self.mqtt_gateway()
+        sender = threading.Thread(target=gw.mmdvm.transmit, args=("N1ADJ", "ALL"), kwargs={"frames": 50})
+        sender.start()
+        time.sleep(0.5)
+        self.client.publish("m17gw-e2e/command", "Reflector M17-TWO A")
+        self.assertIsNotNone(self.refl2.accept(timeout=1.0), "not acted on at once")
+        sender.join()
 
 
 class SignalTest(GatewayTest):

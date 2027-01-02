@@ -273,10 +273,9 @@ TEST(network_ping_is_answered_with_pong)
 	network.close();
 }
 
-// Current behaviour, parity requirement 4: a PING while linking is ignored, so a link whose
-// ACKN was lost stays in LINKING even though the reflector is PINGing it. The PR that
-// implements requirement 4 changes this test.
-TEST(network_ping_while_linking_is_ignored)
+// A reflector only PINGs a client it has accepted, so a PING while linking means the ACKN
+// was lost: the link is taken as made, the PING is answered, and no more CONNs are sent
+TEST(network_ping_while_linking_links)
 {
 	CFakeReflector reflector;
 	CM17Network network(CALLSIGN, SUFFIX, 0U, false);
@@ -290,7 +289,48 @@ TEST(network_ping_while_linking_is_ignored)
 	reflector.send(control("PING"));
 	settle(network);
 
+	CHECK(network.getStatus() == M17NET_STATUS::LINKED);
+	CHECK(reflector.receive().compare(0U, 4U, "PONG") == 0);
+
+	network.clock(3000U);
+	CHECK(reflector.quiet());
+
+	network.close();
+}
+
+// A PING from anywhere but the reflector being linked to doesn't count
+TEST(network_ping_from_elsewhere_while_linking_is_ignored)
+{
+	CFakeReflector reflector;
+	CFakeReflector stranger;
+	CM17Network network(CALLSIGN, SUFFIX, 0U, false);
+
+	sockaddr_storage addr;
+	unsigned int addrLen;
+	reflector.address(addr, addrLen);
+	network.link("M17-M17", addr, addrLen, 'C');
+	reflector.receive();
+
+	stranger.sendToPeerOf(reflector, control("PING"));
+	settle(network);
 	CHECK(network.getStatus() == M17NET_STATUS::LINKING);
+
+	network.close();
+}
+
+// While unlinking, a PING doesn't bring the link back
+TEST(network_ping_while_unlinking_is_ignored)
+{
+	CFakeReflector reflector;
+	CM17Network network(CALLSIGN, SUFFIX, 0U, false);
+	linkUp(network, reflector);
+
+	network.unlink();
+	reflector.receive();
+
+	reflector.send(control("PING"));
+	settle(network);
+	CHECK(network.getStatus() == M17NET_STATUS::UNLINKING);
 	CHECK(reflector.quiet());
 
 	network.close();

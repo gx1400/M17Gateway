@@ -49,9 +49,12 @@ m_suffix("M"),
 m_rptAddress(),
 m_rptPort(0U),
 m_myPort(0U),
+m_myAddress(),
 m_debug(false),
 m_daemon(false),
 m_rfDrop(),
+m_prefixedCommands(false),
+m_infoText(false),
 m_rxFrequency(0U),
 m_txFrequency(0U),
 m_power(0U),
@@ -82,6 +85,7 @@ m_networkHosts1(),
 m_networkHosts2(),
 m_networkReloadTime(0U),
 m_networkHangTime(60U),
+m_networkRelinkAfterDisc(0U),
 m_networkStartup(),
 m_networkRevert(false),
 m_networkDebug(false),
@@ -93,7 +97,9 @@ m_mqttUsername(),
 m_mqttPassword(),
 m_mqttName("m17-gateway"),
 m_remoteCommandsEnabled(false),
-m_remoteCommandsPort(6076U)
+m_remoteCommandsPort(6076U),
+m_remoteCommandsAddress(),
+m_remoteCommandsWaitForClear(false)
 {
 }
 
@@ -183,10 +189,16 @@ bool CConf::read()
 				m_rptPort = (unsigned short)::atoi(value);
 			else if (::strcmp(key, "LocalPort") == 0)
 				m_myPort = (unsigned short)::atoi(value);
+			else if (::strcmp(key, "LocalAddress") == 0)
+				m_myAddress = value;
 			else if (::strcmp(key, "Debug") == 0)
 				m_debug = ::atoi(value) == 1;
 			else if (::strcmp(key, "Daemon") == 0)
 				m_daemon = ::atoi(value) == 1;
+			else if (::strcmp(key, "PrefixedCommands") == 0)
+				m_prefixedCommands = ::atoi(value) == 1;
+			else if (::strcmp(key, "InfoText") == 0)
+				m_infoText = ::atoi(value) == 1;
 			else if (::strcmp(key, "RFDrop") == 0) {
 				// Destinations heard on RF that are not sent to the
 				// reflector, comma separated.
@@ -268,6 +280,8 @@ bool CConf::read()
 				m_networkReloadTime = (unsigned int)::atoi(value);
 			else if (::strcmp(key, "HangTime") == 0)
 				m_networkHangTime = (unsigned int)::atoi(value);
+			else if (::strcmp(key, "RelinkAfterDisc") == 0)
+				m_networkRelinkAfterDisc = (unsigned int)::atoi(value);
 			else if (::strcmp(key, "Startup") == 0) {
 				m_networkStartup = CM17Utils::reflectorName(value);
 			} else if (::strcmp(key, "Revert") == 0)
@@ -294,6 +308,10 @@ bool CConf::read()
 				m_remoteCommandsEnabled = ::atoi(value) == 1;
 			else if (::strcmp(key, "Port") == 0)
 				m_remoteCommandsPort = (unsigned short)::atoi(value);
+			else if (::strcmp(key, "Address") == 0)
+				m_remoteCommandsAddress = value;
+			else if (::strcmp(key, "WaitForClear") == 0)
+				m_remoteCommandsWaitForClear = ::atoi(value) == 1;
 		}
 	}
 
@@ -327,6 +345,11 @@ unsigned short CConf::getMyPort() const
 	return m_myPort;
 }
 
+std::string CConf::getMyAddress() const
+{
+	return m_myAddress;
+}
+
 bool CConf::getDebug() const
 {
 	return m_debug;
@@ -340,6 +363,16 @@ bool CConf::getDaemon() const
 std::vector<std::string> CConf::getRFDrop() const
 {
 	return m_rfDrop;
+}
+
+bool CConf::getPrefixedCommands() const
+{
+	return m_prefixedCommands;
+}
+
+bool CConf::getInfoText() const
+{
+	return m_infoText;
 }
 
 unsigned int CConf::getRxFrequency() const
@@ -492,6 +525,11 @@ unsigned int CConf::getNetworkHangTime() const
 	return m_networkHangTime;
 }
 
+unsigned int CConf::getNetworkRelinkAfterDisc() const
+{
+	return m_networkRelinkAfterDisc;
+}
+
 std::string CConf::getNetworkStartup() const
 {
 	return m_networkStartup;
@@ -550,4 +588,14 @@ std::string CConf::getMQTTPassword() const
 std::string CConf::getMQTTName() const
 {
 	return m_mqttName;
+}
+
+std::string CConf::getRemoteCommandsAddress() const
+{
+	return m_remoteCommandsAddress;
+}
+
+bool CConf::getRemoteCommandsWaitForClear() const
+{
+	return m_remoteCommandsWaitForClear;
 }
