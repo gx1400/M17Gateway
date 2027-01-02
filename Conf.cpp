@@ -91,7 +91,8 @@ m_networkRevert(false),
 m_networkDebug(false),
 m_remoteCommandsEnabled(false),
 m_remoteCommandsPort(6076U),
-m_remoteCommandsAddress()
+m_remoteCommandsAddress(),
+m_remoteCommandsWaitForClear(false)
 {
 }
 
@@ -287,6 +288,8 @@ bool CConf::read()
 				m_remoteCommandsPort = (unsigned short)::atoi(value);
 			else if (::strcmp(key, "Address") == 0)
 				m_remoteCommandsAddress = value;
+			else if (::strcmp(key, "WaitForClear") == 0)
+				m_remoteCommandsWaitForClear = ::atoi(value) == 1;
 		}
 	}
 
@@ -538,4 +541,9 @@ unsigned short CConf::getRemoteCommandsPort() const
 std::string CConf::getRemoteCommandsAddress() const
 {
 	return m_remoteCommandsAddress;
+}
+
+bool CConf::getRemoteCommandsWaitForClear() const
+{
+	return m_remoteCommandsWaitForClear;
 }

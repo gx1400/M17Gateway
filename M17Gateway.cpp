@@ -491,6 +491,11 @@ int CM17Gateway::run()
 	unsigned int relinkAfterDisc = m_conf.getNetworkRelinkAfterDisc();
 	CTimer discTimer(1000U, relinkAfterDisc);
 	std::string discReflector;
+	// With [Remote Commands] WaitForClear, a remote link change waits until nothing has been
+	// heard, relayed or sent for a second, so it doesn't cut a call off. The latest one wins.
+	bool waitForClear = m_conf.getRemoteCommandsWaitForClear();
+	CTimer activity(1000U, 1U);
+	std::string heldCommand;
 
 	// A packet sent to ECHO is returned after a short delay, so the radio has time to return to receive
 	unsigned char* echoPacket = new unsigned char[M17_PACKET_NETWORK_MAX_LENGTH];
@@ -624,6 +629,7 @@ int CM17Gateway::run()
 			// From the reflector to the MMDVM
 			bool ret = m_network->read(buffer);
 			if (ret) {
+				activity.start();
 				CM17LSF lsf;
 				lsf.setNetwork(buffer + 6U);
 
@@ -662,6 +668,7 @@ int CM17Gateway::run()
 			ECHO_STATE est = echo.read(buffer);
 			switch (est) {
 				case ECHO_STATE::DATA:
+					activity.start();
 					if (n > 40U) {
 						CM17LSF lsf;
 						lsf.setNetwork(buffer + 6U);
@@ -703,6 +710,7 @@ int CM17Gateway::run()
 		// From the MMDVM to the reflector or control data
 		bool ret = localNetwork->read(buffer);
 		if (ret) {
+			activity.start();
 			CM17LSF lsf;
 			lsf.setNetwork(buffer + 6U);
 
@@ -826,6 +834,7 @@ int CM17Gateway::run()
 		unsigned char packet[M17_PACKET_NETWORK_MAX_LENGTH];
 		unsigned int packetLength = localNetwork->readPacket(packet);
 		if (packetLength > 0U) {
+			activity.start();
 			CM17LSF lsf;
 			lsf.setNetwork(packet + 4U);
 
@@ -864,6 +873,7 @@ int CM17Gateway::run()
 		if (m_status == M17_STATUS::LINKED) {
 			packetLength = m_network->readPacket(packet);
 			if (packetLength > 0U && !isProbeReply(packet, packetLength)) {
+				activity.start();
 				CM17LSF lsf;
 				lsf.setNetwork(packet + 4U);
 
@@ -905,10 +915,13 @@ int CM17Gateway::run()
 			}
 
 			ret = voice->read(buffer);
-			if (ret)
+			if (ret) {
+				activity.start();
 				localNetwork->write(buffer);
+			}
 		}
 
+		std::string linkCommand;
 		if (remoteSocket != nullptr) {
 			sockaddr_storage addr;
 			unsigned int addrLen;
@@ -917,66 +930,15 @@ int CM17Gateway::run()
 			if (res > 0) {
 				buffer[res] = '\0';
 				if (::memcmp(buffer + 0U, "Reflector", 9U) == 0) {
-					std::string reflector = CM17Utils::reflectorName((strlen((char*)buffer + 0U) > 10) ? std::string((char*)(buffer + 10U)) : "");
-
-					// As for RF: the current reflector again when not linked to it.
-					bool unlinked = (m_status == M17_STATUS::NOTLINKED) || (m_status == M17_STATUS::UNLINKING);
-					if (reflector != m_reflector || (unlinked && !reflector.empty())) {
-						if (m_status == M17_STATUS::LINKED || m_status == M17_STATUS::LINKING) {
-							LogMessage("Unlinked from reflector %s by remote command", m_reflector.c_str());
-
-							m_network->unlink();
-
-							hangTimer.stop();
-						}
-
-						CM17Reflector* refl = reflectors.find(reflector);
-						if (refl != nullptr) {
-							char module = reflector.at(M17_CALLSIGN_LENGTH - 1U);
-							if (module >= 'A' && module <= 'Z') {
-								m_reflector = reflector;
-								m_addr      = refl->m_addr;
-								m_addrLen   = refl->m_addrLen;
-								m_module    = module;
-
-								// Link to the new reflector
-								LogMessage("Switched to reflector %s by remote command", m_reflector.c_str());
-
-								m_status = m_oldStatus = M17_STATUS::LINKING;
-								m_network->link(m_reflector, m_addr, m_addrLen, m_module);
-
-								if (voice != nullptr) {
-									voice->linkedTo(m_reflector);
-									voice->start();
-								}
-
-								hangTimer.start();
-							} else {
-								// Not a module: the old link is gone, say so.
-								LogWarning("Invalid module in %s requested by remote command", reflector.c_str());
-
-								m_reflector.clear();
-								if (m_status == M17_STATUS::LINKED || m_status == M17_STATUS::LINKING)
-									m_status = m_oldStatus = M17_STATUS::UNLINKING;
-
-								if (voice != nullptr) {
-									voice->unlinked();
-									voice->start();
-								}
-							}
-						} else {
-							m_reflector.clear();
-							if (m_status == M17_STATUS::LINKED || m_status == M17_STATUS::LINKING) {
-								m_status = m_oldStatus = M17_STATUS::UNLINKING;
-
-								if (voice != nullptr) {
-									voice->unlinked();
-									voice->start();
-								}
-							}
-
-							hangTimer.stop();
-						}
+					bool busy = (activity.isRunning() && !activity.hasExpired()) || m_status == M17_STATUS::ECHO;
+					if (waitForClear && busy) {
+						if (!heldCommand.empty())
+							LogMessage("Remote command \"%s\" replaced by a newer one", heldCommand.c_str());
+						heldCommand = std::string((char*)buffer);
+						LogMessage("Remote command \"%s\" held until the channel is clear", heldCommand.c_str());
+					} else {
+						heldCommand.clear();
+						linkCommand = std::string((char*)buffer);
 					}
 				} else if (::memcmp(buffer + 0U, "status", 6U) == 0) {
 					std::string state = std::string("m17:") + ((m_network == nullptr) ? "n/a" : ((m_network->getStatus() == M17NET_STATUS::LINKED) ? "conn" : "disc"));
@@ -988,6 +950,77 @@ int CM17Gateway::run()
 					remoteSocket->write((unsigned char*)host.c_str(), (unsigned int)host.length(), addr, addrLen);
 				} else {
 					CUtils::dump("Invalid remote command received", buffer, res);
+				}
+			}
+		}
+
+		// A held link change, once the channel is clear
+		if (linkCommand.empty() && !heldCommand.empty() && !(activity.isRunning() && !activity.hasExpired()) && m_status != M17_STATUS::ECHO) {
+			LogMessage("The channel is clear, acting on remote command \"%s\"", heldCommand.c_str());
+			linkCommand = heldCommand;
+			heldCommand.clear();
+		}
+
+		if (!linkCommand.empty()) {
+			std::string reflector = CM17Utils::reflectorName((linkCommand.size() > 10U) ? linkCommand.substr(10U) : "");
+
+			// As for RF: the current reflector again when not linked to it.
+			bool unlinked = (m_status == M17_STATUS::NOTLINKED) || (m_status == M17_STATUS::UNLINKING);
+			if (reflector != m_reflector || (unlinked && !reflector.empty())) {
+				if (m_status == M17_STATUS::LINKED || m_status == M17_STATUS::LINKING) {
+					LogMessage("Unlinked from reflector %s by remote command", m_reflector.c_str());
+
+					m_network->unlink();
+
+					hangTimer.stop();
+				}
+
+				CM17Reflector* refl = reflectors.find(reflector);
+				if (refl != nullptr) {
+					char module = reflector.at(M17_CALLSIGN_LENGTH - 1U);
+					if (module >= 'A' && module <= 'Z') {
+						m_reflector = reflector;
+						m_addr      = refl->m_addr;
+						m_addrLen   = refl->m_addrLen;
+						m_module    = module;
+
+						// Link to the new reflector
+						LogMessage("Switched to reflector %s by remote command", m_reflector.c_str());
+
+						m_status = m_oldStatus = M17_STATUS::LINKING;
+						m_network->link(m_reflector, m_addr, m_addrLen, m_module);
+
+						if (voice != nullptr) {
+							voice->linkedTo(m_reflector);
+							voice->start();
+						}
+
+						hangTimer.start();
+					} else {
+						// Not a module: the old link is gone, say so.
+						LogWarning("Invalid module in %s requested by remote command", reflector.c_str());
+
+						m_reflector.clear();
+						if (m_status == M17_STATUS::LINKED || m_status == M17_STATUS::LINKING)
+							m_status = m_oldStatus = M17_STATUS::UNLINKING;
+
+						if (voice != nullptr) {
+							voice->unlinked();
+							voice->start();
+						}
+					}
+				} else {
+					m_reflector.clear();
+					if (m_status == M17_STATUS::LINKED || m_status == M17_STATUS::LINKING) {
+						m_status = m_oldStatus = M17_STATUS::UNLINKING;
+
+						if (voice != nullptr) {
+							voice->unlinked();
+							voice->start();
+						}
+					}
+
+					hangTimer.stop();
 				}
 			}
 		}
@@ -1022,6 +1055,7 @@ int CM17Gateway::run()
 			}
 		}
 
+		activity.clock(ms);
 		echoPacketTimer.clock(ms);
 		clockProbe(ms);
 		if (hangTimer.isRunning() && hangTimer.hasExpired()) {
