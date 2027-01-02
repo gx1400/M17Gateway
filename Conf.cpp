@@ -82,6 +82,7 @@ m_networkHosts1(),
 m_networkHosts2(),
 m_networkReloadTime(0U),
 m_networkHangTime(60U),
+m_networkRelinkAfterDisc(0U),
 m_networkStartup(),
 m_networkRevert(false),
 m_networkDebug(false),
@@ -261,6 +262,8 @@ bool CConf::read()
 				m_networkReloadTime = (unsigned int)::atoi(value);
 			else if (::strcmp(key, "HangTime") == 0)
 				m_networkHangTime = (unsigned int)::atoi(value);
+			else if (::strcmp(key, "RelinkAfterDisc") == 0)
+				m_networkRelinkAfterDisc = (unsigned int)::atoi(value);
 			else if (::strcmp(key, "Startup") == 0) {
 				m_networkStartup = CM17Utils::reflectorName(value);
 			} else if (::strcmp(key, "Revert") == 0)
@@ -473,6 +476,11 @@ unsigned int CConf::getNetworkReloadTime() const
 unsigned int CConf::getNetworkHangTime() const
 {
 	return m_networkHangTime;
+}
+
+unsigned int CConf::getNetworkRelinkAfterDisc() const
+{
+	return m_networkRelinkAfterDisc;
 }
 
 std::string CConf::getNetworkStartup() const

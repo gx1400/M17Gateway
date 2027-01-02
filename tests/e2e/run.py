@@ -151,6 +151,40 @@ class StartupTest(GatewayTest):
         self.assertIsNotNone(pong)
         self.assertEqual(decode_callsign(pong[4:10]), LINK_CALLSIGN)
 
+    # Unchanged by default: a DISC from the reflector leaves the gateway unlinked
+    def test_disc_from_reflector_stays_unlinked_by_default(self):
+        gw = self.linked_gateway()
+        self.refl.send(b"DISC")
+        self.assertIsNone(self.refl.recv_until(lambda d: d[:4] == b"CONN", timeout=4.0))
+        self.assertEqual(gw.command("status"), "m17:disc")
+
+    def test_relink_after_disc(self):
+        gw = self.linked_gateway(extra={"Network": {"RelinkAfterDisc": 2}})
+        self.refl.send(b"DISC")
+        start = time.monotonic()
+        conn = self.refl.wait_conn(timeout=5.0)
+        self.assertIsNotNone(conn, "no CONN after the DISC")
+        self.assertGreater(time.monotonic() - start, 1.5)
+        self.assertEqual(conn[10:11], b"C")
+        self.refl.send(b"ACKN")
+        time.sleep(0.3)
+        self.assertEqual(gw.command("status"), "m17:conn")
+
+    def test_no_relink_after_disc_if_the_link_was_dropped(self):
+        gw = self.linked_gateway(extra={"Network": {"RelinkAfterDisc": 2}})
+        self.refl.send(b"DISC")
+        time.sleep(0.5)
+        gw.command("Reflector", reply=False)
+        self.assertIsNone(self.refl.recv_until(lambda d: d[:4] == b"CONN", timeout=3.5))
+
+    def test_no_relink_after_disc_if_linked_elsewhere(self):
+        gw = self.linked_gateway(extra={"Network": {"RelinkAfterDisc": 2}})
+        self.refl.send(b"DISC")
+        time.sleep(0.5)
+        gw.command("Reflector M17-TWO A", reply=False)
+        self.assertIsNotNone(self.refl2.accept())
+        self.assertIsNone(self.refl.recv_until(lambda d: d[:4] == b"CONN", timeout=3.5))
+
     def test_stop_sends_disc(self):
         gw = self.linked_gateway()
         gw.stop()

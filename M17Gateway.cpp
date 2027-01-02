@@ -415,6 +415,11 @@ int CM17Gateway::run()
 
 	CTimer hangTimer(1000U, m_conf.getNetworkHangTime());
 
+	// Linking again after the reflector disconnects the gateway (DISC), if RelinkAfterDisc is set
+	unsigned int relinkAfterDisc = m_conf.getNetworkRelinkAfterDisc();
+	CTimer discTimer(1000U, relinkAfterDisc);
+	std::string discReflector;
+
 	// A packet sent to ECHO is returned after a short delay, so the radio has time to return to receive
 	unsigned char* echoPacket = new unsigned char[M17_PACKET_NETWORK_MAX_LENGTH];
 	unsigned int echoPacketLength = 0U;
@@ -507,6 +512,14 @@ int CM17Gateway::run()
 				if (voice != nullptr) {
 					voice->unlinked();
 					voice->start();
+				}
+
+				// The reflector sent DISC: by the specification it may be going down for
+				// maintenance, and the client may link again after a while
+				if (netStatus == M17NET_STATUS::NOTLINKED && relinkAfterDisc > 0U) {
+					LogMessage("Linking to %s again in %u seconds", m_reflector.c_str(), relinkAfterDisc);
+					discReflector = m_reflector;
+					discTimer.start();
 				}
 				break;
 			}
@@ -900,6 +913,18 @@ int CM17Gateway::run()
 		echo.clock(ms);
 
 		hangTimer.clock(ms);
+		discTimer.clock(ms);
+		if (discTimer.isRunning() && discTimer.hasExpired()) {
+			discTimer.stop();
+
+			// Not if the link was changed or dropped in the meantime
+			if (m_status == M17_STATUS::NOTLINKED && !m_reflector.empty() && m_reflector == discReflector) {
+				LogMessage("Linking again to %s, which disconnected the gateway", m_reflector.c_str());
+				m_status = M17_STATUS::LINKING;
+				m_network->link(m_reflector, m_addr, m_addrLen, m_module);
+			}
+		}
+
 		echoPacketTimer.clock(ms);
 		clockProbe(ms);
 		if (hangTimer.isRunning() && hangTimer.hasExpired()) {
