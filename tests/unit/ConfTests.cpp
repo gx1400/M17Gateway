@@ -161,6 +161,23 @@ TEST(conf_info_text)
 	CHECK(!sample.getInfoText());
 }
 
+TEST(conf_remote_wait_for_clear)
+{
+	CTempFile none("[Remote Commands]\nEnable=1\n");
+	CConf confNone(none.path());
+	CHECK(confNone.read());
+	CHECK(!confNone.getRemoteCommandsWaitForClear());
+
+	CTempFile set("[Remote Commands]\nWaitForClear=1\n");
+	CConf conf(set.path());
+	CHECK(conf.read());
+	CHECK(conf.getRemoteCommandsWaitForClear());
+
+	CConf sample(SOURCE_DIR "/M17Gateway.ini");
+	CHECK(sample.read());
+	CHECK(!sample.getRemoteCommandsWaitForClear());
+}
+
 TEST(conf_missing_file)
 {
 	CConf conf("/nonexistent/M17Gateway.ini");

@@ -21,6 +21,7 @@ import os
 import signal
 import socket
 import sys
+import threading
 import time
 import unittest
 
@@ -314,6 +315,77 @@ class RemoteCommandTest(GatewayTest):
     def test_remote_commands_off(self):
         gw = self.gateway(remote=False)
         self.assertIsNone(gw.command("status", timeout=0.5))
+
+
+class WaitForClearTest(GatewayTest):
+    """[Remote Commands] WaitForClear=1 holds a link change while the channel is busy."""
+
+    def stream_from_reflector(self, seconds, stream_id=0x3333):
+        """Voice from the reflector for the time, in a background thread; the thread."""
+        def run():
+            frames = int(seconds / 0.04)
+            for fn in range(frames):
+                self.refl.send(stream_frame("G4KLX", "M17-M17 C", fn, last=(fn == frames - 1), stream_id=stream_id))
+                time.sleep(0.04)
+        t = threading.Thread(target=run)
+        t.start()
+        return t
+
+    def test_default_acts_at_once(self):
+        gw = self.linked_gateway()
+        t = self.stream_from_reflector(3.0)
+        time.sleep(0.5)
+        start = time.monotonic()
+        gw.command("Reflector M17-TWO A", reply=False)
+        self.assertIsNotNone(self.refl2.wait_conn(timeout=2.0))
+        self.assertLess(time.monotonic() - start, 1.0)
+        t.join()
+
+    def test_held_while_a_stream_is_relayed(self):
+        gw = self.linked_gateway(extra={"Remote Commands": {"WaitForClear": 1}})
+        t = self.stream_from_reflector(3.0)
+        time.sleep(0.5)
+        gw.command("Reflector M17-TWO A", reply=False)
+        # status and host still answer at once, and the link hasn't changed yet
+        self.assertEqual(gw.command("host"), 'm17:"M17-M17_C"')
+        self.assertIsNone(self.refl2.wait_conn(timeout=2.0), "linked during the stream")
+        t.join()
+        end = time.monotonic()
+        self.assertIsNotNone(self.refl2.wait_conn(timeout=4.0), "not linked after the stream")
+        self.assertLess(time.monotonic() - end, 3.5)
+
+    def test_held_while_a_local_radio_transmits(self):
+        gw = self.linked_gateway(extra={"Remote Commands": {"WaitForClear": 1}})
+        def rf():
+            gw.mmdvm.transmit("N1ADJ", "ALL      ", frames=60)
+        t = threading.Thread(target=rf)
+        t.start()
+        time.sleep(0.5)
+        gw.command("Reflector M17-TWO A", reply=False)
+        self.assertIsNone(self.refl2.wait_conn(timeout=1.5), "linked while the radio was transmitting")
+        t.join()
+        self.assertIsNotNone(self.refl2.wait_conn(timeout=4.0))
+
+    def test_the_latest_held_command_wins(self):
+        gw = self.linked_gateway(extra={"Remote Commands": {"WaitForClear": 1}})
+        t = self.stream_from_reflector(2.5)
+        time.sleep(0.5)
+        gw.command("Reflector M17-TWO A", reply=False)
+        time.sleep(0.2)
+        gw.command("Reflector M17-TWO B", reply=False)
+        t.join()
+        conn = self.refl2.wait_conn(timeout=4.0)
+        self.assertIsNotNone(conn)
+        self.assertEqual(conn[10:11], b"B")
+        self.assertIsNone(self.refl2.recv_until(lambda d: d[:4] == b"CONN" and d[10:11] == b"A", timeout=1.0))
+
+    def test_acts_at_once_when_the_channel_is_clear(self):
+        gw = self.linked_gateway(extra={"Remote Commands": {"WaitForClear": 1}})
+        time.sleep(1.2)
+        start = time.monotonic()
+        gw.command("Reflector M17-TWO A", reply=False)
+        self.assertIsNotNone(self.refl2.wait_conn(timeout=2.0))
+        self.assertLess(time.monotonic() - start, 1.0)
 
 
 class StreamTest(GatewayTest):
