@@ -105,6 +105,8 @@ m_mqttStreamEvents(false),
 m_mqttTLSEnabled(false),
 m_mqttCAFile(),
 m_mqttCommandTopic(),
+m_mqttDiscovery(false),
+m_mqttDiscoveryPrefix("homeassistant"),
 m_remoteCommandsEnabled(false),
 m_remoteCommandsPort(6076U),
 m_remoteCommandsAddress(),
@@ -334,6 +336,10 @@ bool CConf::read()
 				m_mqttCAFile = value;
 			else if (::strcmp(key, "CommandTopic") == 0)
 				m_mqttCommandTopic = value;
+			else if (::strcmp(key, "Discovery") == 0)
+				m_mqttDiscovery = ::atoi(value) == 1;
+			else if (::strcmp(key, "DiscoveryPrefix") == 0)
+				m_mqttDiscoveryPrefix = value;
 		} else if (section == SECTION::REMOTE_COMMANDS) {
 			if (::strcmp(key, "Enable") == 0)
 				m_remoteCommandsEnabled = ::atoi(value) == 1;
@@ -664,6 +670,16 @@ std::string CConf::getMQTTCAFile() const
 std::string CConf::getMQTTCommandTopic() const
 {
 	return m_mqttCommandTopic;
+}
+
+bool CConf::getMQTTDiscovery() const
+{
+	return m_mqttDiscovery;
+}
+
+std::string CConf::getMQTTDiscoveryPrefix() const
+{
+	return m_mqttDiscoveryPrefix;
 }
 
 std::string CConf::getRemoteCommandsAddress() const

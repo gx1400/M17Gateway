@@ -99,6 +99,8 @@ TEST(conf_defaults)
 	CHECK(!conf.getMQTTTLSEnabled());
 	CHECK_EQ(conf.getMQTTCAFile(), std::string(""));
 	CHECK_EQ(conf.getMQTTCommandTopic(), std::string(""));
+	CHECK(!conf.getMQTTDiscovery());
+	CHECK_EQ(conf.getMQTTDiscoveryPrefix(), std::string("homeassistant"));
 	CHECK_EQ(conf.getGPSDPort(), std::string("2947"));
 }
 
@@ -203,6 +205,21 @@ TEST(conf_mqtt_command_topic)
 	CConf conf(on.path());
 	CHECK(conf.read());
 	CHECK_EQ(conf.getMQTTCommandTopic(), std::string("request"));
+}
+
+// Nothing for Home Assistant unless asked for, also with the sample file
+TEST(conf_mqtt_discovery)
+{
+	CConf sample(SOURCE_DIR "/M17Gateway.ini");
+	CHECK(sample.read());
+	CHECK(!sample.getMQTTDiscovery());
+	CHECK_EQ(sample.getMQTTDiscoveryPrefix(), std::string("homeassistant"));
+
+	CTempFile on("[General]\nCallsign=N1ADJ\n\n[MQTT]\nDiscovery=1\nDiscoveryPrefix=ha\n");
+	CConf conf(on.path());
+	CHECK(conf.read());
+	CHECK(conf.getMQTTDiscovery());
+	CHECK_EQ(conf.getMQTTDiscoveryPrefix(), std::string("ha"));
 }
 
 // Without MQTT, APRS goes to this address and port over UDP

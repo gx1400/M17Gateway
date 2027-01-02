@@ -163,7 +163,8 @@
 			"telemetry": {"type": "integer"},
 			"stream_events": {"type": "boolean"},
 			"tls": {"type": "boolean"},
-			"command_topic": {"$comment": "Empty when there is none", "type": "string"}
+			"command_topic": {"$comment": "Empty when there is none", "type": "string"},
+			"discovery": {"type": "boolean"}
 		},
 		"required": ["timestamp", "schema", "program", "version", "commit", "started", "callsign", "options", "features"]
 	}
