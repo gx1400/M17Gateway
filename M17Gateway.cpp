@@ -912,6 +912,7 @@ int CM17Gateway::run()
 		if (m_mqtt != nullptr && m_mqtt->connects() != m_mqttConnects) {
 			m_mqttConnects = m_mqtt->connects();
 			writeStateInfo();
+			writeDiscovery();
 			writeStateLink();
 		}
 
@@ -1763,6 +1764,7 @@ void CM17Gateway::writeStateInfo()
 	features["stream_events"]     = m_conf.getMQTTStreamEvents();
 	features["tls"]               = m_conf.getMQTTTLSEnabled();
 	features["command_topic"]     = commandTopic();
+	features["discovery"]         = m_conf.getMQTTDiscovery();
 	json["features"] = features;
 
 	publishObject(m_conf.getMQTTName(), "state/info", "info", json, true, MQTT_QOS::AT_LEAST_ONCE);
@@ -1858,6 +1860,80 @@ bool CM17Gateway::startsStream(const unsigned char* frame, uint16_t& id, bool& o
 	open = (fn & 0x8000U) == 0U;
 
 	return starts;
+}
+
+// With [MQTT] Discovery=1: a retained message for each thing Home Assistant can show, on
+// <DiscoveryPrefix>/<kind>/m17gateway_<Name>/<thing>/config, saying which of the gateway's topics
+// it is on and how to read it there. Home Assistant then shows the gateway as a device with these
+// sensors without being configured. Nothing else is published for it: the values are the
+// availability, state and telemetry messages that are there anyway.
+void CM17Gateway::writeDiscovery()
+{
+#if !defined(NO_MQTT)
+	if (m_mqtt == nullptr || !m_conf.getMQTTDiscovery())
+		return;
+
+	const std::string name   = m_conf.getMQTTName();
+	const std::string prefix = m_conf.getMQTTDiscoveryPrefix();
+
+	// Home Assistant takes letters, digits, _ and - in these
+	std::string node = "m17gateway_" + name;
+	for (std::string::iterator it = node.begin(); it != node.end(); ++it) {
+		if (!::isalnum((unsigned char)*it) && *it != '_' && *it != '-')
+			*it = '_';
+	}
+
+	nlohmann::json device;
+	device["identifiers"]  = nlohmann::json::array({node});
+	device["name"]         = "M17Gateway " + name;
+	device["model"]        = "M17Gateway";
+	device["manufacturer"] = "M17 Project";
+	device["sw_version"]   = VERSION;
+
+	auto entity = [&](const char* kind, const char* id, const char* label, const std::string& topic, const std::string& value, nlohmann::json more) {
+		more["name"]               = label;
+		more["unique_id"]          = node + "_" + id;
+		more["state_topic"]        = name + "/" + topic;
+		more["value_template"]     = value;
+		more["availability_topic"] = name + "/availability";
+		more["device"]             = device;
+
+		std::string config = prefix + "/" + kind + "/" + node + "/" + id + "/config";
+		m_mqtt->publish(config.c_str(), more.dump(), true, MQTT_QOS::AT_LEAST_ONCE);
+	};
+
+	entity("binary_sensor", "linked", "Linked", "state/link", "{{ 'ON' if value_json.link.state == 'linked' else 'OFF' }}", {{"device_class", "connectivity"}});
+	entity("sensor", "link_state", "Link state", "state/link", "{{ value_json.link.state }}", {{"icon", "mdi:link-variant"}});
+	entity("sensor", "reflector", "Reflector", "state/link", "{{ (value_json.link.reflector | default('')) ~ ' ' ~ (value_json.link.module | default('')) }}", {{"icon", "mdi:radio-tower"}});
+
+	// The telemetry, when there is any
+	if (m_conf.getMQTTTelemetry() > 0U) {
+		struct { const char* m_id; const char* m_label; bool m_seconds; } NUMBERS[] = {
+			{"uptime",             "Uptime",                        true},
+			{"link_uptime",        "Link uptime",                   true},
+			{"link_attempts",      "Link attempts",                 false},
+			{"link_refused",       "Links refused",                 false},
+			{"link_lost",          "Links lost",                    false},
+			{"rf_streams",         "Transmissions from the radio",  false},
+			{"net_streams",        "Transmissions from the reflector", false},
+			{"net_frames",         "Frames from the reflector",     false},
+			{"net_frames_missing", "Frames missing from the reflector", false}
+		};
+
+		for (const auto& number : NUMBERS) {
+			nlohmann::json more;
+			more["entity_category"] = "diagnostic";
+			if (number.m_seconds) {
+				more["device_class"]        = "duration";
+				more["unit_of_measurement"] = "s";
+			} else {
+				more["state_class"] = "total_increasing";
+			}
+
+			entity("sensor", number.m_id, number.m_label, "telemetry", std::string("{{ value_json.telemetry.") + number.m_id + " }}", more);
+		}
+	}
+#endif
 }
 
 // A Reflector command held until the channel is clear, or none: it shows in the link state

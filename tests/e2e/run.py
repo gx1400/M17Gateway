@@ -19,6 +19,7 @@ They pin what the gateway does today, so a later change shows which behaviour it
 
 import json
 import os
+import re
 import shutil
 import signal
 import socket
@@ -1965,6 +1966,110 @@ class MqttRequestTest(MqttBase):
         self.assertIsNone(self.request({"id": 1, "command": "status"}, timeout=1.5))
         gw.stop()
         self.assertIn("[MQTT] CommandTopic=request isn't used", gw.output())
+
+
+class MqttDiscoveryTest(MqttBase):
+    """[MQTT] Discovery=1: retained messages that tell Home Assistant where the gateway's values are.
+    Checked against what Home Assistant's MQTT discovery expects, not against Home Assistant itself."""
+
+    ON = {"MQTT": {"Discovery": 1, "Telemetry": 1}}
+
+    def configs(self, prefix="homeassistant", seconds=1.5, retained=True):
+        """The discovery messages a client that connects now is sent: {topic: config}. They must be
+        retained ones, unless the gateway may be publishing them just now."""
+        late = MqttClient(self.broker.port, "m17gw-e2e-ha")
+        self.addCleanup(late.close)
+        late.subscribe(f"{prefix}/#")
+        late.pump(seconds)
+        if retained:
+            self.assertTrue(all(r for t, p, r in late.messages), "a discovery message isn't retained")
+        return {t: json.loads(p) for t, p, r in late.messages}
+
+    def test_off_by_default(self):
+        self.mqtt_gateway()
+        self.assertEqual(self.configs(), {})
+        self.assertIs(self.state("info")["features"]["discovery"], False)
+
+    def test_entities(self):
+        self.mqtt_gateway(extra=self.ON)
+        configs = self.configs()
+        names = sorted(t.split("/", 1)[1] for t in configs)
+        self.assertEqual(names, sorted(
+            ["binary_sensor/m17gateway_m17gw-e2e/linked/config"] +
+            [f"sensor/m17gateway_m17gw-e2e/{n}/config" for n in (
+                "link_state", "reflector", "uptime", "link_uptime", "link_attempts", "link_refused", "link_lost",
+                "rf_streams", "net_streams", "net_frames", "net_frames_missing")]))
+        ids = set()
+        for topic, config in configs.items():
+            for key in ("name", "unique_id", "state_topic", "value_template", "availability_topic", "device"):
+                self.assertIn(key, config, topic)
+            self.assertEqual(config["availability_topic"], "m17gw-e2e/availability", topic)
+            # One device for them all
+            self.assertEqual(config["device"]["identifiers"], ["m17gateway_m17gw-e2e"], topic)
+            self.assertEqual(config["device"]["model"], "M17Gateway", topic)
+            self.assertTrue(config["unique_id"].startswith("m17gateway_m17gw-e2e_"), topic)
+            ids.add(config["unique_id"])
+        self.assertEqual(len(ids), len(configs), "the ids aren't unique")
+        self.assertIs(self.state("info")["features"]["discovery"], True)
+
+    # Every value is read from a message the gateway really publishes, at a place that is really in it
+    def test_values_are_where_the_configs_say(self):
+        self.mqtt_gateway(extra=self.ON)
+        messages = {
+            "m17gw-e2e/state/link": json.loads(self.retained("m17gw-e2e/state/link")),
+            "m17gw-e2e/telemetry": {"telemetry": self.telemetry()},
+        }
+        for topic, config in self.configs().items():
+            self.assertIn(config["state_topic"], messages, topic)
+            paths = re.findall(r"value_json((?:\.\w+)+)", config["value_template"])
+            self.assertTrue(paths, topic)
+            for path in paths:
+                value = messages[config["state_topic"]]
+                for part in path.strip(".").split("."):
+                    self.assertIn(part, value, f"{topic}: {path}")
+                    value = value[part]
+
+    # Home Assistant's own words for there and gone are the ones on <Name>/availability
+    def test_availability_payloads_are_home_assistants_defaults(self):
+        gw = self.mqtt_gateway(extra=self.ON)
+        self.assertEqual(self.retained("m17gw-e2e/availability"), b"online")
+        gw.stop()
+        self.assertEqual(self.retained("m17gw-e2e/availability"), b"offline")
+        for config in self.configs().values():
+            self.assertNotIn("payload_available", config)
+            self.assertNotIn("payload_not_available", config)
+
+    def test_no_telemetry_sensors_without_telemetry(self):
+        self.mqtt_gateway(extra={"MQTT": {"Discovery": 1, "Telemetry": 0}})
+        self.assertEqual(sorted(t.split("/")[-2] for t in self.configs()), ["link_state", "linked", "reflector"])
+
+    def test_another_prefix(self):
+        self.mqtt_gateway(extra={"MQTT": {"Discovery": 1, "DiscoveryPrefix": "ha"}})
+        self.assertEqual(len(self.configs("ha")), 12)
+        self.assertEqual(self.configs("homeassistant", seconds=0.5), {})
+
+    # A name with characters Home Assistant doesn't take in an id
+    def test_name_is_made_fit_for_an_id(self):
+        gw = self.gateway(mqtt_port=self.broker.port, extra={"MQTT": {"Discovery": 1, "Name": "m17.gw 1"}})
+        configs = {}
+        deadline = time.monotonic() + 5.0
+        while not configs and time.monotonic() < deadline:
+            configs = self.configs(seconds=0.5, retained=False)
+        self.assertTrue(configs, "no discovery messages")
+        for topic, config in configs.items():
+            self.assertRegex(topic, r"^homeassistant/\w+/m17gateway_m17_gw_1/\w+/config$")
+            self.assertEqual(config["state_topic"].split("/")[0], "m17.gw 1")
+
+    # Again after a broker restart, which forgets them
+    def test_again_after_a_broker_restart(self):
+        self.mqtt_gateway(extra=self.ON)
+        self.assertEqual(len(self.configs()), 12)
+        self.broker.restart()
+        configs = {}
+        deadline = time.monotonic() + 15.0
+        while len(configs) < 12 and time.monotonic() < deadline:
+            configs = self.configs(seconds=1.0, retained=False)
+        self.assertEqual(len(self.configs()), 12)
 
 
 class SignalTest(GatewayTest):

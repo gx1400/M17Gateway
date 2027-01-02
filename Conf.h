@@ -106,6 +106,8 @@ public:
 	bool           getMQTTTLSEnabled() const;
 	std::string    getMQTTCAFile() const;
 	std::string    getMQTTCommandTopic() const;
+	bool           getMQTTDiscovery() const;
+	std::string    getMQTTDiscoveryPrefix() const;
 
 	// The Remote Commands section
 	bool           getRemoteCommandsEnabled() const;
@@ -183,6 +185,8 @@ private:
 	bool           m_mqttTLSEnabled;
 	std::string    m_mqttCAFile;
 	std::string    m_mqttCommandTopic;
+	bool           m_mqttDiscovery;
+	std::string    m_mqttDiscoveryPrefix;
 
 	bool           m_remoteCommandsEnabled;
 	unsigned short m_remoteCommandsPort;

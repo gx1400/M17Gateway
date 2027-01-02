@@ -151,6 +151,8 @@ private:
 	// The retained state, on <Name>/state/link and <Name>/state/info
 	void writeStateLink();
 	void writeStateInfo();
+	// What Home Assistant needs to show the gateway by itself, under its discovery prefix
+	void writeDiscovery();
 	void setHeld(const std::string& command);
 	// The counters and a few gauges, on <Name>/telemetry
 	void writeTelemetry(unsigned int hosts, unsigned int hostsAge);
