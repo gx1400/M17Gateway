@@ -417,11 +417,9 @@ class Gateway:
         self.dir = tempfile.mkdtemp(prefix="m17gw-e2e-")
         self.gateway_port, self.rpt_port, self.network_port, self.remote_port = free_ports(4)
         self.log_path = os.path.join(self.dir, "stdout.log")
-        # The gateway always connects to a broker. Without one of the test's own, a port nothing
-        # listens on, so a test never talks to a broker that happens to run on this machine.
+        # Without a broker of the test's own the configuration has no [MQTT] section, like one
+        # from before MQTT, and so MQTT is off
         self.mqtt_name = "m17gw-e2e"
-        if mqtt_port is None:
-            mqtt_port = free_ports(1)[0]
 
         hosts_file = os.path.join(self.dir, "M17Hosts.txt")
         with open(hosts_file, "w") as f:
@@ -440,11 +438,13 @@ class Gateway:
             "Log": {"DisplayLevel": 1, "FileLevel": 0, "FilePath": self.dir, "FileRoot": "M17Gateway", "FileRotate": 0},
             "Voice": {"Enabled": 1 if voice else 0, "Language": "en_GB", "Directory": audio_dir},
             "APRS": {"Enable": 0},
-            "MQTT": {"Address": "127.0.0.1", "Port": mqtt_port, "Keepalive": 60, "Auth": 0, "Name": self.mqtt_name},
             "Network": {"Port": self.network_port, "HostsFile1": hosts_file, "HostsFile2": hosts2_file,
                         "ReloadTime": 0, "Revert": 1 if revert else 0, "HangTime": hang_time, "Debug": 0},
             "Remote Commands": {"Enable": 1 if remote else 0, "Port": self.remote_port},
         }
+        if mqtt_port is not None:
+            # No Enable key, like a configuration written for MQTT before there was one
+            sections["MQTT"] = {"Address": "127.0.0.1", "Port": mqtt_port, "Keepalive": 60, "Auth": 0, "Name": self.mqtt_name}
         if startup:
             sections["Network"]["Startup"] = startup
         for section, keys in (extra or {}).items():

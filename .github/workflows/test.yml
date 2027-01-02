@@ -35,3 +35,29 @@ jobs:
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           # The MQTT tests need the broker installed above: fail, don't skip, if it's missing
           E2E_REQUIRE_MQTT=1 make -C tests e2e
+
+  test-without-mqtt:
+    # "make MQTT=0": the gateway without MQTT, on a system with neither libmosquitto nor nlohmann/json
+    runs-on: ubuntu-24.04
+    container: debian:bookworm
+    defaults:
+      run:
+        shell: bash
+    timeout-minutes: 15
+    steps:
+      - name: Install build dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends build-essential git ca-certificates python3
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Unit tests
+        run: make -C tests unit MQTT=0
+
+      - name: End-to-end tests
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          make MQTT=0
+          if ldd M17Gateway | grep -q mosquitto; then echo "::error::built with MQTT=0 but linked to libmosquitto"; exit 1; fi
+          E2E_NO_MQTT=1 python3 -W ignore::ResourceWarning tests/e2e/run.py ./M17Gateway

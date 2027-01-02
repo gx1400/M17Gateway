@@ -235,6 +235,8 @@ jobs:
           | \`plain\` | no GPS |
           | \`gpsd\` | \`[GPSD]\` support; needs that release's libgps (\`libgps28\` on bookworm, \`libgps30t64\` on trixie) |
 
+          Every binary is built with MQTT and needs libmosquitto (\`apt install libmosquitto1\`), whether or not MQTT is used. MQTT is off unless the configuration has an \`[MQTT]\` section. To run without the library, build from source with \`make MQTT=0\`.
+
           Each archive has the binary, \`M17Gateway.ini\`, \`Audio/\`, \`M17HostsUpdate.sh\`, the systemd unit and a \`VERSION\` file that lists what the binary needs. Check downloads with \`sha256sum -c SHA256SUMS --ignore-missing\`, and their build provenance with \`gh attestation verify <file> --repo $GITHUB_REPOSITORY\`.
           EOF
 

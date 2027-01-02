@@ -208,6 +208,7 @@ void Log(unsigned int level, const char* fmt, ...)
 	}
 }
 
+#if !defined(NO_MQTT)
 void WriteJSON(const std::string& topLevel, nlohmann::json& json, bool retain)
 {
 	if (m_mqtt != nullptr) {
@@ -218,3 +219,4 @@ void WriteJSON(const std::string& topLevel, nlohmann::json& json, bool retain)
 		m_mqtt->publish("json", top.dump(), retain);
 	}
 }
+#endif

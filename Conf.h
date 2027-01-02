@@ -63,6 +63,8 @@ public:
 
 	// The APRS section
 	bool         getAPRSEnabled() const;
+	std::string  getAPRSAddress() const;
+	unsigned int getAPRSPort() const;
 	std::string  getAPRSSuffix() const;
 	std::string  getAPRSDescription() const;
 	std::string  getAPRSSymbol() const;
@@ -89,7 +91,8 @@ public:
 	bool           getNetworkRevert() const;
 	bool           getNetworkDebug() const;
 
-	// The MQTT section
+	// The MQTT section. Enabled by Enable, or without it by the section being there
+	bool           getMQTTEnabled() const;
 	std::string    getMQTTAddress() const;
 	unsigned short getMQTTPort() const;
 	unsigned int   getMQTTKeepalive() const;
@@ -135,6 +138,8 @@ private:
 	unsigned int m_logMQTTLevel;
 
 	bool         m_aprsEnabled;
+	std::string  m_aprsAddress;
+	unsigned int m_aprsPort;
 	std::string  m_aprsSuffix;
 	std::string  m_aprsDescription;
 	std::string  m_aprsSymbol;
@@ -158,6 +163,7 @@ private:
 	bool           m_networkRevert;
 	bool           m_networkDebug;
 
+	bool           m_mqttEnabled;
 	std::string    m_mqttAddress;
 	unsigned short m_mqttPort;
 	unsigned int   m_mqttKeepalive;
