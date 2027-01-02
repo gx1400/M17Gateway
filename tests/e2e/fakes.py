@@ -258,8 +258,12 @@ class Broker:
         with open(conf, "w") as f:
             # Started as root (in CI's container) it would change to a mosquitto user otherwise
             f.write(f"listener {self.port} 127.0.0.1\nallow_anonymous true\npersistence false\nuser root\n")
+        self.conf = conf
         self.log = open(os.path.join(self.dir, "broker.log"), "w")
-        self.proc = subprocess.Popen([find_broker(), "-c", conf], stdout=self.log, stderr=subprocess.STDOUT)
+        self.start()
+
+    def start(self):
+        self.proc = subprocess.Popen([find_broker(), "-c", self.conf], stdout=self.log, stderr=subprocess.STDOUT)
         deadline = time.monotonic() + 5.0
         while True:
             try:
@@ -271,7 +275,7 @@ class Broker:
                     raise RuntimeError("the mosquitto broker didn't start")
                 time.sleep(0.05)
 
-    def close(self):
+    def stop(self):
         if self.proc.poll() is None:
             self.proc.terminate()
             try:
@@ -279,6 +283,14 @@ class Broker:
             except subprocess.TimeoutExpired:
                 self.proc.kill()
                 self.proc.wait()
+
+    def restart(self):
+        """Stopped and started again on the same port. Nothing is kept: retained messages are gone."""
+        self.stop()
+        self.start()
+
+    def close(self):
+        self.stop()
         if not self.log.closed:
             self.log.close()
 

@@ -17,6 +17,7 @@
  */
 
 #include "MQTTConnection.h"
+#include "Thread.h"
 
 // Built with make MQTT=0 there is no MQTT, and no need for libmosquitto
 #if !defined(NO_MQTT)
@@ -42,7 +43,11 @@ m_subs(subs),
 m_keepalive(keepalive),
 m_qos(qos),
 m_mosq(nullptr),
-m_connected(false)
+m_connected(false),
+m_availTopic(),
+m_online(),
+m_offline(),
+m_saidOffline(false)
 {
 	assert(!host.empty());
 	assert(port > 0U);
@@ -76,6 +81,12 @@ bool CMQTTConnection::open()
 
 	if (m_authEnabled)
 		::mosquitto_username_pw_set(m_mosq, m_username.c_str(), m_password.c_str());
+
+	if (!m_availTopic.empty()) {
+		int rc = ::mosquitto_will_set(m_mosq, m_availTopic.c_str(), (int)m_offline.size(), m_offline.c_str(), static_cast<int>(MQTT_QOS::AT_LEAST_ONCE), true);
+		if (rc != MOSQ_ERR_SUCCESS)
+			::fprintf(stderr, "MQTT Error setting the last will: %s\n", ::mosquitto_strerror(rc));
+	}
 
 	::mosquitto_connect_callback_set(m_mosq, onConnect);
 	::mosquitto_subscribe_callback_set(m_mosq, onSubscribe);
@@ -118,6 +129,18 @@ bool CMQTTConnection::publish(const char* topic, const std::string& text, bool r
 
 bool CMQTTConnection::publish(const char* topic, const unsigned char* data, unsigned int len, bool retain)
 {
+	return publish(topic, data, len, retain, m_qos);
+}
+
+bool CMQTTConnection::publish(const char* topic, const std::string& text, bool retain, MQTT_QOS qos)
+{
+	assert(topic != nullptr);
+
+	return publish(topic, (unsigned char*)text.c_str(), (unsigned int)text.size(), retain, qos);
+}
+
+bool CMQTTConnection::publish(const char* topic, const unsigned char* data, unsigned int len, bool retain, MQTT_QOS qos)
+{
 	assert(topic != nullptr);
 	assert(data != nullptr);
 
@@ -128,13 +151,13 @@ bool CMQTTConnection::publish(const char* topic, const unsigned char* data, unsi
 		char topicEx[100U];
 		::sprintf(topicEx, "%s/%s", m_name.c_str(), topic);
 
-		int rc = ::mosquitto_publish(m_mosq, nullptr, topicEx, len, data, static_cast<int>(m_qos), retain);
+		int rc = ::mosquitto_publish(m_mosq, nullptr, topicEx, len, data, static_cast<int>(qos), retain);
 		if (rc != MOSQ_ERR_SUCCESS) {
 			::fprintf(stderr, "MQTT Error publishing: %s\n", ::mosquitto_strerror(rc));
 			return false;
 		}
 	} else {
-		int rc = ::mosquitto_publish(m_mosq, nullptr, topic, len, data, static_cast<int>(m_qos), retain);
+		int rc = ::mosquitto_publish(m_mosq, nullptr, topic, len, data, static_cast<int>(qos), retain);
 		if (rc != MOSQ_ERR_SUCCESS) {
 			::fprintf(stderr, "MQTT Error publishing: %s\n", ::mosquitto_strerror(rc));
 			return false;
@@ -144,9 +167,34 @@ bool CMQTTConnection::publish(const char* topic, const unsigned char* data, unsi
 	return true;
 }
 
+void CMQTTConnection::setAvailability(const std::string& topic, const std::string& online, const std::string& offline)
+{
+	assert(!topic.empty());
+
+	// As publish(): a topic without a / goes under the name
+	m_availTopic = (topic.find_first_of('/') == std::string::npos) ? m_name + "/" + topic : topic;
+	m_online     = online;
+	m_offline    = offline;
+}
+
+bool CMQTTConnection::publishOffline()
+{
+	if (m_availTopic.empty() || !m_connected)
+		return false;
+
+	m_saidOffline = true;
+
+	return publish(m_availTopic.c_str(), m_offline, true, MQTT_QOS::AT_LEAST_ONCE);
+}
+
 void CMQTTConnection::close()
 {
 	if (m_mosq != nullptr) {
+		// A disconnect in good order doesn't make the broker publish the last will, so say offline here
+		// if the caller hasn't, and give the MQTT thread a moment to send it
+		if (!m_saidOffline && publishOffline())
+			CThread::sleep(250U);
+
 		::mosquitto_disconnect(m_mosq);
 		::mosquitto_loop_stop(m_mosq, true);
 		::mosquitto_destroy(m_mosq);
@@ -167,6 +215,11 @@ void CMQTTConnection::onConnect(mosquitto* mosq, void* obj, int rc)
 
 	CMQTTConnection* p = static_cast<CMQTTConnection*>(obj);
 	p->m_connected = true;
+
+	if (!p->m_availTopic.empty()) {
+		p->m_saidOffline = false;
+		p->publish(p->m_availTopic.c_str(), p->m_online, true, MQTT_QOS::AT_LEAST_ONCE);
+	}
 
 	for (std::vector<std::pair<std::string, void (*)(const unsigned char*, unsigned int)>>::const_iterator it = p->m_subs.cbegin(); it != p->m_subs.cend(); ++it) {
 		std::string topic = (*it).first;

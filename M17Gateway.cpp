@@ -476,6 +476,9 @@ int CM17Gateway::run()
 			subscriptions.push_back(std::make_pair("command", CM17Gateway::onCommand));
 
 		m_mqtt = new CMQTTConnection(m_conf.getMQTTAddress(), m_conf.getMQTTPort(), m_conf.getMQTTName(), m_conf.getMQTTAuthEnabled(), m_conf.getMQTTUsername(), m_conf.getMQTTPassword(), subscriptions, m_conf.getMQTTKeepalive());
+		// <Name>/availability says online, retained, while the gateway is connected to the broker, and
+		// offline once it has stopped or the broker has lost it
+		m_mqtt->setAvailability("availability", "online", "offline");
 		ret = m_mqtt->open();
 		if (!ret) {
 			delete m_mqtt;
@@ -1243,6 +1246,7 @@ int CM17Gateway::run()
 	writeJSONStatus("M17Gateway is stopping");
 
 	if (m_mqtt != nullptr) {
+		m_mqtt->publishOffline();
 		// Give the MQTT thread time to deliver the last messages, the link message is retained
 		CThread::sleep(500U);
 		m_mqtt->close();
