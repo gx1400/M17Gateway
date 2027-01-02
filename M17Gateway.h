@@ -88,6 +88,10 @@ private:
 	static bool isBroadcast(const std::string& dst);
 	// With prefixed set, /ECHO, #ECHO, /INFO and #INFO are read as ECHO and INFO
 	static std::string radioCommand(const std::string& dst, bool prefixed);
+	// The link state in words, the text reply to a packet sent to INFO
+	std::string infoText() const;
+	// An SMS packet from this gateway to the callsign, as MMDVMHost takes it
+	unsigned int createTextPacket(const std::string& dst, const std::string& text, unsigned char* packet) const;
 	void writeStream(unsigned char* buffer, const std::string& src, const std::string& dst);
 };
 

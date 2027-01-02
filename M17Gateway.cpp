@@ -283,6 +283,61 @@ std::string CM17Gateway::radioCommand(const std::string& dst, bool prefixed)
 	return dst;
 }
 
+std::string CM17Gateway::infoText() const
+{
+	std::string gateway = trim(m_conf.getCallsign()) + " " + m_conf.getSuffix().substr(0U, 1U);
+
+	// "M17-M17 C", and "URFSIN C" rather than the padded "URFSIN  C"
+	std::string reflector;
+	for (char c : trim(m_reflector)) {
+		if (c != ' ' || reflector.empty() || reflector.back() != ' ')
+			reflector.push_back(c);
+	}
+
+	if (m_status == M17_STATUS::LINKED)
+		return gateway + " is linked to " + reflector;
+
+	if (m_status == M17_STATUS::LINKING)
+		return gateway + " is not linked; trying to link to " + reflector;
+
+	if (!reflector.empty() && m_network->getStatus() == M17NET_STATUS::REJECTED)
+		return gateway + " is not linked; " + reflector + " refused the link";
+
+	return gateway + " is not linked to a reflector";
+}
+
+unsigned int CM17Gateway::createTextPacket(const std::string& dst, const std::string& text, unsigned char* packet) const
+{
+	assert(packet != nullptr);
+
+	unsigned char* p = packet;
+	::memcpy(p, "M17P", 4U);
+	p += 4U;
+
+	// TYPE is all zeros for packet mode, and META is unused
+	::memset(p, 0x00U, M17_LSF_LENGTH_BYTES);
+	CM17Utils::encodeCallsign(dst, p + 0U);
+	CM17Utils::encodeCallsign(linkCallsign(), p + 6U);
+	CM17Utils::addCRC16(p, M17_LSF_LENGTH_BYTES - M17_CRC_LENGTH_BYTES);
+	p += M17_LSF_LENGTH_BYTES;
+
+	// An SMS: the protocol, the text with its terminating zero, then the CRC
+	unsigned int length = (unsigned int)text.size();
+	unsigned int room = M17_PACKET_NETWORK_MAX_LENGTH - (unsigned int)(p - packet) - 2U - M17_CRC_LENGTH_BYTES;
+	if (length > room)
+		length = room;
+
+	unsigned char* payload = p;
+	*p++ = M17_PACKET_PROTOCOL_SMS;
+	::memcpy(p, text.c_str(), length);
+	p += length;
+	*p++ = 0x00U;
+	CM17Utils::addCRC16(payload, (unsigned int)(p - payload));
+	p += M17_CRC_LENGTH_BYTES;
+
+	return (unsigned int)(p - packet);
+}
+
 bool CM17Gateway::isBroadcast(const std::string& dst)
 {
 	std::string trimmed = trim(dst);
@@ -450,6 +505,7 @@ int CM17Gateway::run()
 
 	std::vector<std::string> rfDrop = m_conf.getRFDrop();
 	bool prefixedCommands = m_conf.getPrefixedCommands();
+	bool infoText = m_conf.getInfoText();
 
 	std::string startupReflector = m_conf.getNetworkStartup();
 	bool revert = m_conf.getNetworkRevert();
@@ -782,6 +838,13 @@ int CM17Gateway::run()
 
 				::memcpy(echoPacket, packet, packetLength);
 				echoPacketLength = packetLength;
+				echoPacketTimer.start();
+				hangTimer.start();
+			} else if (infoText && radioCommand(dst, prefixedCommands) == "INFO") {
+				// Answered with the link state in a text message, after the same short delay as the echo
+				std::string text = this->infoText();
+				LogMessage("Packet from %s to INFO, answering \"%s\"", src.c_str(), text.c_str());
+				echoPacketLength = createTextPacket(src, text, echoPacket);
 				echoPacketTimer.start();
 				hangTimer.start();
 			} else if (m_status == M17_STATUS::LINKED && isLegacyReflector()) {
