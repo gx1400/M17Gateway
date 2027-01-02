@@ -103,6 +103,8 @@ public:
 	bool           getMQTTRetainedCommands() const;
 	unsigned int   getMQTTTelemetry() const;
 	bool           getMQTTStreamEvents() const;
+	bool           getMQTTTLSEnabled() const;
+	std::string    getMQTTCAFile() const;
 
 	// The Remote Commands section
 	bool           getRemoteCommandsEnabled() const;
@@ -177,6 +179,8 @@ private:
 	bool           m_mqttRetainedCommands;
 	unsigned int   m_mqttTelemetry;
 	bool           m_mqttStreamEvents;
+	bool           m_mqttTLSEnabled;
+	std::string    m_mqttCAFile;
 
 	bool           m_remoteCommandsEnabled;
 	unsigned short m_remoteCommandsPort;

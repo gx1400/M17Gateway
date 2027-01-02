@@ -137,7 +137,8 @@
 			"aprs": {"type": "boolean"},
 			"gpsd": {"type": "boolean"},
 			"telemetry": {"type": "integer"},
-			"stream_events": {"type": "boolean"}
+			"stream_events": {"type": "boolean"},
+			"tls": {"type": "boolean"}
 		},
 		"required": ["timestamp", "schema", "program", "version", "commit", "started", "callsign", "options", "features"]
 	}

@@ -19,6 +19,7 @@ They pin what the gateway does today, so a later change shows which behaviour it
 
 import json
 import os
+import shutil
 import signal
 import socket
 import sys
@@ -770,6 +771,9 @@ class MqttBase(GatewayTest):
     """The gateway with a real mosquitto broker. Needs the mosquitto broker installed; set
     E2E_REQUIRE_MQTT=1 to fail instead of skipping without it."""
 
+    # Whether the broker also takes TLS, on a second port. That needs the openssl command, for its certificate.
+    TLS = False
+
     def setUp(self):
         if os.environ.get("E2E_NO_MQTT"):
             self.skipTest("the gateway was built without MQTT (E2E_NO_MQTT=1)")
@@ -777,8 +781,12 @@ class MqttBase(GatewayTest):
             if os.environ.get("E2E_REQUIRE_MQTT"):
                 self.fail("the mosquitto broker isn't installed")
             self.skipTest("the mosquitto broker isn't installed")
+        if self.TLS and shutil.which("openssl") is None:
+            if os.environ.get("E2E_REQUIRE_MQTT"):
+                self.fail("the openssl command isn't installed")
+            self.skipTest("the openssl command isn't installed")
         super().setUp()
-        self.broker = Broker()
+        self.broker = Broker(tls=self.TLS)
         self.addCleanup(self.broker.close)
         self.client = MqttClient(self.broker.port)
         self.addCleanup(self.client.close)
@@ -1638,6 +1646,72 @@ class MqttStreamTest(MqttBase):
         self.stream(range(3))
         self.assertIsNotNone(self.stream_event())
         self.assertIsNone(self.retained("m17gw-e2e/event/stream", timeout=1.0))
+
+
+class MqttTlsTest(MqttBase):
+    """[MQTT] TLS=1: the connection to the broker with TLS, and only to a broker whose certificate checks."""
+
+    TLS = True
+
+    def tls(self, **keys):
+        return {"MQTT": dict({"TLS": 1}, **keys)}
+
+    # The test's own client uses the broker's other port, without TLS: the messages are the same
+    def test_connects_with_the_authority_that_issued_the_certificate(self):
+        gw = self.mqtt_gateway(mqtt_port=self.broker.tls_port, extra=self.tls(CAFile=self.broker.ca))
+        self.assertEqual(self.ask("host"), 'm17:"M17-M17_C"')
+        self.assertEqual(self.retained("m17gw-e2e/availability"), b"online")
+        self.assertIs(self.state("info")["features"]["tls"], True)
+        gw.stop()
+        self.assertNotIn("certificate verify failed", gw.output())
+
+    def test_refuses_a_certificate_from_another_authority(self):
+        gw = self.gateway(startup="M17-M17_C", mqtt_port=self.broker.tls_port, extra=self.tls(CAFile=self.broker.other_ca))
+        self.assertIsNotNone(self.refl.accept())
+        self.assertIsNone(self.retained("m17gw-e2e/availability", timeout=3.0), "connected to a broker it can't check")
+        # And carries on without MQTT
+        self.assertEqual(gw.command("status"), "m17:conn")
+        gw.stop()
+        self.assertIn("certificate verify failed", gw.output())
+        self.assertNotIn("on_connect: Connection Accepted", gw.output())
+
+    # With no CAFile the authorities the system trusts are used, and the test's own isn't one of them
+    def test_refuses_an_unknown_authority_without_a_ca_file(self):
+        gw = self.gateway(startup="M17-M17_C", mqtt_port=self.broker.tls_port, extra=self.tls())
+        self.assertIsNotNone(self.refl.accept())
+        self.assertIsNone(self.retained("m17gw-e2e/availability", timeout=3.0), "connected to a broker it can't check")
+        gw.stop()
+        self.assertNotIn("on_connect: Connection Accepted", gw.output())
+
+    # The failure is said once, not at every attempt, which is every second or so
+    def test_says_why_once(self):
+        gw = self.gateway(mqtt_port=self.broker.tls_port, extra=self.tls(CAFile=self.broker.other_ca))
+        time.sleep(5.0)
+        gw.stop()
+        self.assertEqual(gw.output().count("certificate verify failed"), 1)
+
+    # A CA file that isn't there: no MQTT, rather than MQTT without TLS
+    def test_no_mqtt_when_the_ca_file_is_missing(self):
+        gw = self.gateway(startup="M17-M17_C", mqtt_port=self.broker.port, extra=self.tls(CAFile="/no/such/ca.pem"))
+        self.assertIsNotNone(self.refl.accept())
+        self.assertIsNone(self.retained("m17gw-e2e/availability", timeout=2.0), "connected without TLS")
+        self.assertEqual(gw.command("status"), "m17:conn")
+        gw.stop()
+        self.assertIn("the CA file /no/such/ca.pem can't be read", gw.output())
+        self.assertIn("Unable to start MQTT, continuing without it", gw.output())
+
+    # TLS asked for on a port that doesn't take it: no connection, and not one without TLS
+    def test_no_connection_to_a_port_without_tls(self):
+        gw = self.gateway(startup="M17-M17_C", mqtt_port=self.broker.port, extra=self.tls(CAFile=self.broker.ca))
+        self.assertIsNotNone(self.refl.accept())
+        self.assertIsNone(self.retained("m17gw-e2e/availability", timeout=3.0), "connected without TLS")
+        gw.stop()
+        self.assertNotIn("on_connect: Connection Accepted", gw.output())
+
+    # Without TLS=1 the TLS port is of no use, and the plain one works as ever
+    def test_without_tls_nothing_changes(self):
+        self.mqtt_gateway()
+        self.assertIs(self.state("info")["features"]["tls"], False)
 
 
 class SignalTest(GatewayTest):

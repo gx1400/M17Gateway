@@ -39,6 +39,7 @@ public:
 #include <mosquitto.h>
 
 #include <atomic>
+#include <ctime>
 #include <vector>
 #include <string>
 
@@ -70,6 +71,11 @@ public:
 	// connection is then lost without close(), as when the program dies, the broker publishes offline
 	// there itself (the last will). So the topic says whether anything else retained can be believed.
 	void setAvailability(const std::string& topic, const std::string& online, const std::string& offline);
+	// Before open(). The connection is then made with TLS, and only to a broker whose certificate is for
+	// the address connected to and was issued by an authority in the file, or, with no file, by one
+	// the system trusts. Never without TLS instead: if it can't be set up, open() fails.
+	void setTLS(const std::string& caFile);
+
 	// Publishes offline, for an orderly stop, when the broker doesn't. close() does it if it wasn't done.
 	bool publishOffline();
 
@@ -96,11 +102,16 @@ private:
 	std::string    m_offline;
 	bool           m_saidOffline;
 	std::atomic<unsigned int> m_connects;
+	bool           m_tls;
+	std::string    m_caFile;
+	std::string    m_lastError;
+	time_t         m_lastErrorTime;
 
 	static void onConnect(mosquitto* mosq, void* obj, int rc);
 	static void onSubscribe(mosquitto* mosq, void* obj, int mid, int qosCount, const int* grantedQOS);
 	static void onMessage(mosquitto* mosq, void* obj, const mosquitto_message* message);
 	static void onDisconnect(mosquitto* mosq, void* obj, int rc);
+	static void onLog(mosquitto* mosq, void* obj, int level, const char* text);
 };
 
 #endif

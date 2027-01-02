@@ -48,7 +48,11 @@ m_availTopic(),
 m_online(),
 m_offline(),
 m_saidOffline(false),
-m_connects(0U)
+m_connects(0U),
+m_tls(false),
+m_caFile(),
+m_lastError(),
+m_lastErrorTime(0)
 {
 	assert(!host.empty());
 	assert(port > 0U);
@@ -82,6 +86,40 @@ bool CMQTTConnection::open()
 
 	if (m_authEnabled)
 		::mosquitto_username_pw_set(m_mosq, m_username.c_str(), m_password.c_str());
+
+	if (m_tls) {
+		int rc;
+		if (!m_caFile.empty()) {
+			// The library only says its arguments are wrong
+			FILE* fp = ::fopen(m_caFile.c_str(), "rb");
+			if (fp == nullptr) {
+				::fprintf(stderr, "MQTT Error setting up TLS: the CA file %s can't be read\n", m_caFile.c_str());
+				::mosquitto_destroy(m_mosq);
+				m_mosq = nullptr;
+				return false;
+			}
+			::fclose(fp);
+
+			rc = ::mosquitto_tls_set(m_mosq, m_caFile.c_str(), nullptr, nullptr, nullptr, nullptr);
+		} else {
+#if LIBMOSQUITTO_VERSION_NUMBER >= 2000000
+			rc = ::mosquitto_int_option(m_mosq, MOSQ_OPT_TLS_USE_OS_CERTS, 1);
+#else
+			rc = ::mosquitto_tls_set(m_mosq, nullptr, "/etc/ssl/certs", nullptr, nullptr, nullptr);
+#endif
+		}
+
+		// Not without TLS instead, that isn't what was asked for
+		if (rc != MOSQ_ERR_SUCCESS) {
+			::fprintf(stderr, "MQTT Error setting up TLS%s%s: %s\n", m_caFile.empty() ? "" : " with CA file ", m_caFile.c_str(), ::mosquitto_strerror(rc));
+			::mosquitto_destroy(m_mosq);
+			m_mosq = nullptr;
+			return false;
+		}
+
+		// Why a connection with TLS fails, a certificate that doesn't check for one, is only in the library's log
+		::mosquitto_log_callback_set(m_mosq, onLog);
+	}
 
 	if (!m_availTopic.empty()) {
 		int rc = ::mosquitto_will_set(m_mosq, m_availTopic.c_str(), (int)m_offline.size(), m_offline.c_str(), static_cast<int>(MQTT_QOS::AT_LEAST_ONCE), true);
@@ -188,6 +226,12 @@ bool CMQTTConnection::publishOffline()
 	return publish(m_availTopic.c_str(), m_offline, true, MQTT_QOS::AT_LEAST_ONCE);
 }
 
+void CMQTTConnection::setTLS(const std::string& caFile)
+{
+	m_tls    = true;
+	m_caFile = caFile;
+}
+
 unsigned int CMQTTConnection::connects() const
 {
 	return m_connects;
@@ -280,6 +324,29 @@ void CMQTTConnection::onMessage(mosquitto* mosq, void* obj, const mosquitto_mess
 			break;
 		}
 	}
+}
+
+// The library's errors, each once, and again after a minute if it goes on: the connection is tried
+// again every second or so
+void CMQTTConnection::onLog(mosquitto* mosq, void* obj, int level, const char* text)
+{
+	assert(obj != nullptr);
+
+	if (text == nullptr || (level & (MOSQ_LOG_ERR | MOSQ_LOG_WARNING)) == 0)
+		return;
+
+	CMQTTConnection* p = static_cast<CMQTTConnection*>(obj);
+
+	time_t now;
+	::time(&now);
+
+	if (p->m_lastError == text && (now - p->m_lastErrorTime) < 60)
+		return;
+
+	p->m_lastError     = text;
+	p->m_lastErrorTime = now;
+
+	::fprintf(stderr, "MQTT: %s\n", text);
 }
 
 void CMQTTConnection::onDisconnect(mosquitto* mosq, void* obj, int rc)
