@@ -1549,6 +1549,97 @@ class MqttTelemetryTest(MqttBase):
         self.assertEqual(message["mqtt_connects"], 2)
 
 
+class MqttStreamTest(MqttBase):
+    """The frames missing from the reflector's streams: counted in the telemetry, and with
+    [MQTT] StreamEvents=1 a message on <Name>/event/stream as each stream ends."""
+
+    EVENTS = {"MQTT": {"Telemetry": 1, "StreamEvents": 1}}
+
+    def stream(self, numbers, last=True, stream_id=0x3333, src="G4KLX"):
+        """Frames with these numbers from the reflector, the final one marked as the last unless told otherwise."""
+        for i, fn in enumerate(numbers):
+            self.refl.send(stream_frame(src, "M17-M17 C", fn, last=(last and i == len(numbers) - 1), stream_id=stream_id))
+            time.sleep(0.04)
+
+    def stream_event(self, timeout=5.0, **want):
+        return self.client.wait_json("m17gw-e2e/event/stream", "stream",
+                                     lambda v: all(v.get(k) == x for k, x in want.items()), timeout)
+
+    def test_whole_stream_has_nothing_missing(self):
+        self.mqtt_gateway(extra=self.EVENTS)
+        self.stream(range(10))
+        event = self.stream_event()
+        self.assertIsNotNone(event, "no event for the stream")
+        self.assertEqual((event["frames"], event["frames_missing"], event["complete"]), (10, 0, True))
+        self.assertEqual((event["source"], event["src_callsign"], event["reflector"], event["module"]), ("network", "G4KLX", "M17-M17", "C"))
+        self.assertEqual(event["schema"], 1)
+        self.assertGreaterEqual(event["duration"], 0.3)
+        self.assertLess(event["duration"], 2.0)
+        self.assertEqual(self.telemetry(lambda t: t["net_frames"] == 10)["net_frames_missing"], 0)
+
+    def test_frames_left_out_are_missing(self):
+        self.mqtt_gateway(extra=self.EVENTS)
+        self.stream([0, 1, 2, 5, 6, 8, 9])
+        event = self.stream_event()
+        self.assertIsNotNone(event)
+        self.assertEqual((event["frames"], event["frames_missing"], event["complete"]), (7, 3, True))
+        message = self.telemetry(lambda t: t["net_frames"] == 7)
+        self.assertEqual((message["net_frames_missing"], message["net_streams"]), (3, 1))
+
+    # Counted without the events too, which are off unless asked for
+    def test_no_events_by_default(self):
+        self.mqtt_gateway(extra={"MQTT": {"Telemetry": 1}})
+        self.stream([0, 1, 4, 5])
+        message = self.telemetry(lambda t: t["net_frames"] == 4)
+        self.assertIsNotNone(message)
+        self.assertEqual(message["net_frames_missing"], 2)
+        self.assertIsNone(self.stream_event(timeout=1.5))
+        self.assertIs(self.state("info")["features"]["stream_events"], False)
+
+    # Joined part of the way through: what came before isn't missing
+    def test_stream_joined_late(self):
+        self.mqtt_gateway(extra=self.EVENTS)
+        self.stream(range(50, 56))
+        event = self.stream_event()
+        self.assertIsNotNone(event)
+        self.assertEqual((event["frames"], event["frames_missing"]), (6, 0))
+
+    def test_repeated_frame_is_not_a_gap(self):
+        self.mqtt_gateway(extra=self.EVENTS)
+        self.stream([0, 1, 2, 1, 3, 4])
+        event = self.stream_event()
+        self.assertIsNotNone(event)
+        self.assertEqual((event["frames"], event["frames_missing"]), (6, 0))
+
+    # The last frame lost: the stream ends after a second of silence, and says it wasn't complete
+    def test_stream_without_its_last_frame(self):
+        self.mqtt_gateway(extra=self.EVENTS)
+        self.stream([0, 1, 3], last=False)
+        self.assertIsNone(self.stream_event(timeout=0.5), "ended before the second of silence")
+        event = self.stream_event(timeout=3.0)
+        self.assertIsNotNone(event, "no event for a stream that never ended")
+        self.assertEqual((event["frames"], event["frames_missing"], event["complete"]), (3, 1, False))
+        self.assertLess(event["duration"], 0.5)
+
+    # Or at once when the next stream starts
+    def test_stream_cut_short_by_the_next(self):
+        self.mqtt_gateway(extra=self.EVENTS)
+        self.stream([0, 1, 2], last=False)
+        self.stream([0, 1, 2, 3], stream_id=0x4444, src="W1AW")
+        first = self.stream_event(src_callsign="G4KLX")
+        self.assertIsNotNone(first)
+        self.assertEqual((first["frames"], first["complete"]), (3, False))
+        second = self.stream_event(src_callsign="W1AW")
+        self.assertIsNotNone(second)
+        self.assertEqual((second["frames"], second["frames_missing"], second["complete"]), (4, 0, True))
+
+    def test_not_retained(self):
+        self.mqtt_gateway(extra=self.EVENTS)
+        self.stream(range(3))
+        self.assertIsNotNone(self.stream_event())
+        self.assertIsNone(self.retained("m17gw-e2e/event/stream", timeout=1.0))
+
+
 class SignalTest(GatewayTest):
     # SIGHUP restarts the gateway in the same process, reading the configuration again
     def test_sighup_restarts_and_relinks(self):

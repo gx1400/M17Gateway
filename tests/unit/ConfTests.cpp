@@ -95,6 +95,7 @@ TEST(conf_defaults)
 	CHECK_EQ(conf.getMQTTName(), std::string("m17-gateway"));
 	CHECK(!conf.getMQTTRetainedCommands());
 	CHECK_EQ(conf.getMQTTTelemetry(), 60U);
+	CHECK(!conf.getMQTTStreamEvents());
 	CHECK_EQ(conf.getGPSDPort(), std::string("2947"));
 }
 
@@ -158,6 +159,19 @@ TEST(conf_mqtt_telemetry)
 	CConf conf2(ten.path());
 	CHECK(conf2.read());
 	CHECK_EQ(conf2.getMQTTTelemetry(), 10U);
+}
+
+// A message for each stream from the reflector only when asked for, also with the sample file
+TEST(conf_mqtt_stream_events)
+{
+	CConf sample(SOURCE_DIR "/M17Gateway.ini");
+	CHECK(sample.read());
+	CHECK(!sample.getMQTTStreamEvents());
+
+	CTempFile on("[General]\nCallsign=N1ADJ\n\n[MQTT]\nStreamEvents=1\n");
+	CConf conf(on.path());
+	CHECK(conf.read());
+	CHECK(conf.getMQTTStreamEvents());
 }
 
 // Without MQTT, APRS goes to this address and port over UDP

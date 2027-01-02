@@ -102,6 +102,7 @@ public:
 	std::string    getMQTTName() const;
 	bool           getMQTTRetainedCommands() const;
 	unsigned int   getMQTTTelemetry() const;
+	bool           getMQTTStreamEvents() const;
 
 	// The Remote Commands section
 	bool           getRemoteCommandsEnabled() const;
@@ -175,6 +176,7 @@ private:
 	std::string    m_mqttName;
 	bool           m_mqttRetainedCommands;
 	unsigned int   m_mqttTelemetry;
+	bool           m_mqttStreamEvents;
 
 	bool           m_remoteCommandsEnabled;
 	unsigned short m_remoteCommandsPort;
