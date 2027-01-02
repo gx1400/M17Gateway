@@ -844,6 +844,12 @@ class MqttBase(GatewayTest):
             time.sleep(0.1)
 
 
+    def event(self, timeout=5.0, **want):
+        """The next link event with these values."""
+        return self.client.wait_json("m17gw-e2e/event/link", "link",
+                                     lambda v: all(v.get(k) == x for k, x in want.items()), timeout)
+
+
 class MqttTest(MqttBase):
     """<Name>/json, <Name>/log, and the remote commands on <Name>/command answered on <Name>/response."""
 
@@ -1282,6 +1288,121 @@ class MqttStateTest(MqttBase):
         self.assertIs(features["retained_commands"], False)
         self.assertEqual(features["relink_after_disc"], 30)
         self.assertIs(features["voice"], False)
+
+
+class MqttEventTest(MqttBase):
+    """<Name>/event/link: each change of the link as it happens, with what caused it. Not retained."""
+
+    def test_startup_and_accepted(self):
+        self.gateway(startup="M17-M17_C", mqtt_port=self.broker.port)
+        self.assertIsNotNone(self.refl.wait_conn())
+        self.assertEqual(self.ask("status"), "m17:disc")
+        self.client.messages.clear()
+        self.refl.send(b"ACKN")
+        event = self.event(cause="accepted")
+        self.assertIsNotNone(event, "no event for the reflector accepting the link")
+        self.assertEqual((event["state"], event["reflector"], event["module"], event["schema"]), ("linked", "M17-M17", "C", 1))
+        self.assertNotIn("by", event)
+        self.assertRegex(event["timestamp"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$")
+
+    def test_not_retained(self):
+        self.mqtt_gateway()
+        self.assertIsNone(self.retained("m17gw-e2e/event/link", timeout=1.0))
+
+    def test_command_over_mqtt(self):
+        self.mqtt_gateway()
+        self.client.messages.clear()
+        self.client.publish("m17gw-e2e/command", "Reflector M17-TWO A")
+        event = self.event(cause="command")
+        self.assertIsNotNone(event)
+        self.assertEqual((event["state"], event["by"], event["reflector"], event["module"]), ("linking", "mqtt", "M17-TWO", "A"))
+        self.assertIsNotNone(self.refl2.accept())
+        self.assertIsNotNone(self.event(cause="accepted", reflector="M17-TWO"))
+
+    def test_command_over_udp(self):
+        gw = self.mqtt_gateway()
+        self.client.messages.clear()
+        gw.command("Reflector M17-TWO A", reply=False)
+        self.assertIsNotNone(self.event(cause="command", by="udp", state="linking", reflector="M17-TWO"))
+
+    # The event for leaving a reflector names it, which the link message doesn't
+    def test_unlink_by_command(self):
+        self.mqtt_gateway()
+        self.client.messages.clear()
+        self.client.publish("m17gw-e2e/command", "Reflector")
+        event = self.event(cause="command")
+        self.assertIsNotNone(event)
+        self.assertEqual((event["state"], event["by"]), ("unlinked", "mqtt"))
+
+    def test_link_and_unlink_from_a_radio(self):
+        gw = self.mqtt_gateway()
+        self.client.messages.clear()
+        gw.mmdvm.transmit("N1ADJ", "M17-TWO A", frames=3)
+        event = self.event(cause="rf")
+        self.assertIsNotNone(event)
+        self.assertEqual((event["state"], event["by"], event["reflector"], event["module"]), ("linking", "N1ADJ", "M17-TWO", "A"))
+        self.assertIsNotNone(self.refl2.accept())
+        self.assertIsNotNone(self.event(cause="accepted"))
+        gw.mmdvm.transmit("W1AW", "UNLINK", frames=3, stream_id=0x2222)
+        event = self.event(cause="rf")
+        self.assertIsNotNone(event)
+        self.assertEqual((event["state"], event["by"], event["reflector"]), ("unlinked", "W1AW", "M17-TWO"))
+
+    def test_nack(self):
+        self.gateway(startup="M17-M17_C", mqtt_port=self.broker.port)
+        self.assertIsNotNone(self.refl.wait_conn())
+        self.assertEqual(self.ask("status"), "m17:disc")
+        self.client.messages.clear()
+        self.refl.send(b"NACK")
+        event = self.event(cause="nack")
+        self.assertIsNotNone(event)
+        self.assertEqual((event["state"], event["reflector"]), ("refused", "M17-M17"))
+
+    def test_disc_and_linking_again(self):
+        self.mqtt_gateway(extra={"Network": {"RelinkAfterDisc": 2}})
+        self.client.messages.clear()
+        self.refl.send(b"DISC")
+        event = self.event(cause="disc")
+        self.assertIsNotNone(event)
+        self.assertEqual((event["state"], event["reflector"]), ("failed", "M17-M17"))
+        event = self.event(cause="relink_after_disc")
+        self.assertIsNotNone(event)
+        self.assertEqual((event["state"], event["reflector"]), ("linking", "M17-M17"))
+
+    def test_revert_for_inactivity(self):
+        gw = self.mqtt_gateway(revert=True, hang_time=2)
+        self.client.messages.clear()
+        gw.command("Reflector M17-TWO A", reply=False)
+        self.assertIsNotNone(self.refl2.accept())
+        event = self.event(cause="inactivity")
+        self.assertIsNotNone(event, "no event for the revert")
+        self.assertEqual((event["state"], event["reflector"]), ("linking", "M17-M17"))
+
+    def test_stopping(self):
+        gw = self.mqtt_gateway()
+        self.client.messages.clear()
+        gw.stop()
+        event = self.event(cause="shutdown")
+        self.assertIsNotNone(event)
+        self.assertEqual(event["state"], "unlinked")
+
+    # Slow, two minutes: a reflector that doesn't answer is tried again after a minute, and one that
+    # goes quiet is linked to again after a minute
+    def test_timeout_and_lost(self):
+        self.gateway(startup="M17-M17_C", mqtt_port=self.broker.port)
+        self.assertIsNotNone(self.refl.wait_conn())
+        self.assertEqual(self.ask("status"), "m17:disc")
+        self.client.messages.clear()
+        event = self.event(cause="timeout", timeout=75.0)
+        self.assertIsNotNone(event, "no event for the attempt that wasn't answered")
+        self.assertEqual((event["state"], event["reflector"]), ("linking", "M17-M17"))
+        # The CONNs of the first minute are still waiting to be read: answer one sent after it
+        self.refl.collect(1.0)
+        self.assertIsNotNone(self.refl.accept(timeout=10.0), "not tried again")
+        self.assertIsNotNone(self.event(cause="accepted"))
+        event = self.event(cause="lost", timeout=75.0)
+        self.assertIsNotNone(event, "no event for the reflector going quiet")
+        self.assertEqual((event["state"], event["reflector"]), ("linking", "M17-M17"))
 
 
 class SignalTest(GatewayTest):

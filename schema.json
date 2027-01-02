@@ -45,6 +45,23 @@
 		"required": ["timestamp", "action", "protocol", "schema", "state", "since"]
 	},
 
+	"event/link": {
+		"$comment": "Published on <Name>/event/link as {\"link\": {...}}, not retained, once for each change of the link, and for each attempt to link that failed.",
+		"type": "object",
+		"timestamp": {"$ref": "#/$defs/timestamp"},
+		"schema": {"$ref": "#/$defs/schema"},
+		"state": {"$comment": "The state afterwards, as in state/link", "type": "string", "enum": ["linked", "linking", "unlinked", "failed", "refused"]},
+		"cause": {
+			"$comment": "startup: [Network] Startup. command: a remote command. rf: a radio. accepted: the reflector's ACKN. nack: its NACK. disc: its DISC. timeout: no answer to linking, tried again. lost: nothing heard from the reflector, linking again. relink_after_disc: [Network] RelinkAfterDisc. inactivity: [Network] Revert and HangTime. shutdown: the gateway stopping.",
+			"type": "string",
+			"enum": ["startup", "command", "rf", "accepted", "nack", "disc", "timeout", "lost", "relink_after_disc", "inactivity", "shutdown"]
+		},
+		"by": {"$comment": "For command: udp or mqtt. For rf: the callsign that sent it.", "type": "string"},
+		"reflector": {"$comment": "The reflector the event is about, also when it is the one just left", "$ref": "#/$defs/reflector"},
+		"module": {"$ref": "#/$defs/module"},
+		"required": ["timestamp", "schema", "state", "cause"]
+	},
+
 	"state/info": {
 		"$comment": "Published on <Name>/state/info as {\"info\": {...}}, retained, at every connect to the broker.",
 		"type": "object",
