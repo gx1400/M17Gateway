@@ -328,13 +328,15 @@ class Broker:
 
 
 class MqttClient:
-    """A small MQTT 3.1.1 client, QoS 0 only, which is all the tests need: it records what
-    arrives on its subscriptions as (topic, payload, retained)."""
+    """A small MQTT 3.1.1 client: it records what arrives on its subscriptions as (topic, payload,
+    retained), and in qos the quality of service each topic's last message came at. It publishes at
+    QoS 0, and subscribes at QoS 0 unless told otherwise."""
 
     def __init__(self, port, client_id="m17gw-e2e"):
         self.sock = socket.create_connection(("127.0.0.1", port), timeout=2.0)
         self.buffer = b""
         self.messages = []
+        self.qos = {}
         # No keepalive: the client sends nothing while it waits, and a test may wait more than a minute
         variable = self._string("MQTT") + bytes([4, 0x02]) + (0).to_bytes(2, "big") + self._string(client_id)
         self._send(0x10, variable)
@@ -394,8 +396,8 @@ class MqttClient:
                     return None, None
                 self.buffer += data
 
-    def subscribe(self, *topics):
-        body = (1).to_bytes(2, "big") + b"".join(self._string(t) + b"\x00" for t in topics)
+    def subscribe(self, *topics, qos=0):
+        body = (1).to_bytes(2, "big") + b"".join(self._string(t) + bytes([qos]) for t in topics)
         self._send(0x82, body)
         while True:
             kind, body = self._read_packet(2.0)
@@ -413,7 +415,18 @@ class MqttClient:
     def _record(self, kind, body):
         if kind is not None and kind & 0xF0 == 0x30:
             n = int.from_bytes(body[0:2], "big")
-            self.messages.append((body[2:2 + n].decode(), body[2 + n:], bool(kind & 0x01)))
+            topic = body[2:2 + n].decode()
+            qos = (kind >> 1) & 0x03
+            payload = body[2 + n:]
+            if qos > 0:
+                # A message to acknowledge: PUBACK for QoS 1, PUBREC for QoS 2
+                self._send(0x40 if qos == 1 else 0x50, payload[0:2])
+                payload = payload[2:]
+            self.qos[topic] = qos
+            self.messages.append((topic, payload, bool(kind & 0x01)))
+        elif kind is not None and kind & 0xF0 == 0x60:
+            # PUBREL, the second half of QoS 2: PUBCOMP
+            self._send(0x70, body[0:2])
 
     def pump(self, duration):
         """Read for a while."""

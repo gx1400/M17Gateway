@@ -1733,6 +1733,64 @@ class TestKitTest(GatewayTest):
         self.assertEqual(udp_listen_addresses(gw.gateway_port), {"0.0.0.0"})
 
 
+class MqttQosTest(MqttBase):
+    """The quality of service each kind of message is published at, seen by a client that asks for the most."""
+
+    def setUp(self):
+        super().setUp()
+        self.most = MqttClient(self.broker.port, "m17gw-e2e-qos")
+        self.addCleanup(self.most.close)
+        self.most.subscribe("m17gw-e2e/#", qos=2)
+
+    def seen(self, topic, timeout=5.0):
+        """The quality of service of the next message on the topic."""
+        message = self.most.wait_for(lambda t, p, r: t == topic, timeout)
+        self.assertIsNotNone(message, f"nothing on {topic}")
+        return self.most.qos[topic]
+
+    def test_log_lines_at_most_once(self):
+        gw = self.mqtt_gateway(extra={"Log": {"MQTTLevel": 1}})
+        gw.command("Reflector M17-TWO A", reply=False)
+        self.assertEqual(self.seen("m17gw-e2e/log"), 0)
+
+    def test_status_link_and_answers_at_least_once(self):
+        gw = self.mqtt_gateway()
+        self.assertEqual(self.seen("m17gw-e2e/json"), 1)
+        self.assertEqual(self.seen("m17gw-e2e/response"), 1)
+        gw.stop()
+        # The subscription to the commands too
+        self.assertIn("on_subscribe: 0:1", gw.output())
+
+    def test_state_and_events_at_least_once(self):
+        self.mqtt_gateway()
+        for topic in ("availability", "state/info", "state/link", "event/link"):
+            self.assertEqual(self.seen(f"m17gw-e2e/{topic}"), 1, topic)
+
+    def test_telemetry_and_stream_events_at_most_once(self):
+        self.mqtt_gateway(extra={"MQTT": {"Telemetry": 1, "StreamEvents": 1}})
+        self.assertEqual(self.seen("m17gw-e2e/telemetry"), 0)
+        for fn in range(3):
+            self.refl.send(stream_frame("G4KLX", "M17-M17 C", fn, last=(fn == 2)))
+        self.assertEqual(self.seen("m17gw-e2e/event/stream"), 0)
+
+    def test_nothing_exactly_once(self):
+        gw = self.mqtt_gateway(extra={"Log": {"MQTTLevel": 1}, "MQTT": {"Telemetry": 1}})
+        gw.command("Reflector M17-TWO A", reply=False)
+        self.assertIsNotNone(self.refl2.accept())
+        self.most.pump(2.0)
+        self.assertGreater(len(self.most.qos), 6)
+        self.assertNotIn(2, self.most.qos.values())
+
+    # A retained message keeps the quality of service it was published at
+    def test_retained_state_for_a_late_client(self):
+        self.mqtt_gateway()
+        late = MqttClient(self.broker.port, "m17gw-e2e-late")
+        self.addCleanup(late.close)
+        late.subscribe("m17gw-e2e/state/link", "m17gw-e2e/json", qos=2)
+        late.pump(1.0)
+        self.assertEqual(late.qos, {"m17gw-e2e/state/link": 1, "m17gw-e2e/json": 1})
+
+
 class SignalTest(GatewayTest):
     # SIGHUP restarts the gateway in the same process, reading the configuration again
     def test_sighup_restarts_and_relinks(self):

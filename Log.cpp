@@ -185,8 +185,9 @@ void Log(unsigned int level, const char* fmt, ...)
 
 	va_end(vl);
 
+	// At most once: a log line is for reading, and most of what is published. Nothing waits on one.
 	if (m_mqtt != nullptr && level >= m_mqttLevel && m_mqttLevel != 0U)
-		m_mqtt->publish("log", buffer);
+		m_mqtt->publish("log", std::string(buffer), false, MQTT_QOS::AT_MODE_ONCE);
 
 	if (level >= m_fileLevel && m_fileLevel != 0U) {
 		bool ret = ::LogOpen();

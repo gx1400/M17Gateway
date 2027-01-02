@@ -495,6 +495,13 @@ int CM17Gateway::run()
 	}
 #endif
 
+	// The quality of service is by what a message is for. At least once (1) for what is acted on or
+	// kept: commands and their answers, the status and link messages, the state and the events. At
+	// most once (0) for what is only read or is followed by the next one: log lines, telemetry,
+	// stream events. Never exactly once (2), which G4KLX's programs use for everything: it costs four
+	// packets a message and buys nothing here, because what is published while the connection is
+	// down is dropped either way, and a repeated message does no harm.
+	//
 	// MQTT, as in G4KLX's gateway programs, in addition to the log file and the UDP remote commands:
 	// status and link messages on <Name>/json, log lines on <Name>/log, and the remote commands on
 	// <Name>/command, answered on <Name>/response. The connection retries in the background if the
@@ -508,7 +515,7 @@ int CM17Gateway::run()
 		if (m_conf.getRemoteCommandsEnabled())
 			subscriptions.push_back(std::make_pair("command", CM17Gateway::onCommand));
 
-		m_mqtt = new CMQTTConnection(m_conf.getMQTTAddress(), m_conf.getMQTTPort(), m_conf.getMQTTName(), m_conf.getMQTTAuthEnabled(), m_conf.getMQTTUsername(), m_conf.getMQTTPassword(), subscriptions, m_conf.getMQTTKeepalive());
+		m_mqtt = new CMQTTConnection(m_conf.getMQTTAddress(), m_conf.getMQTTPort(), m_conf.getMQTTName(), m_conf.getMQTTAuthEnabled(), m_conf.getMQTTUsername(), m_conf.getMQTTPassword(), subscriptions, m_conf.getMQTTKeepalive(), MQTT_QOS::AT_LEAST_ONCE);
 		// <Name>/availability says online, retained, while the gateway is connected to the broker, and
 		// offline once it has stopped or the broker has lost it
 		m_mqtt->setAvailability("availability", "online", "offline");
