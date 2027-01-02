@@ -401,6 +401,7 @@ int CM17Gateway::run()
 	reflectors.load();
 
 	bool triggerVoice = false;
+	bool infoSaysLinking = false;
 	CVoice* voice = nullptr;
 	if (m_conf.getVoiceEnabled()) {
 		voice = new CVoice(m_conf.getVoiceDirectory(), m_conf.getVoiceLanguage(), m_conf.getCallsign());
@@ -658,6 +659,18 @@ int CM17Gateway::run()
 				if ((fn & 0x8000U) == 0x8000U)
 					echo.end();
 			} else if (dst == "INFO") {
+				// The prompt made when the link was asked for says "linked to" before the
+				// reflector has answered: say "linking" until it has, and "linked" after
+				if (voice != nullptr) {
+					if (m_status == M17_STATUS::LINKING) {
+						voice->linkingTo(m_reflector);
+						infoSaysLinking = true;
+					} else if (m_status == M17_STATUS::LINKED && infoSaysLinking) {
+						voice->linkedTo(m_reflector);
+						infoSaysLinking = false;
+					}
+				}
+
 				hangTimer.start();
 				triggerVoice = true;
 			} else if (dst == "UNLINK") {
