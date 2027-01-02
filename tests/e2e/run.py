@@ -589,6 +589,18 @@ class InfoTextTest(GatewayTest):
         self.assertIsNotNone(reply, "no reply to #INFO")
         self.assertEqual(packet_text(reply)["text"], "N1ADJ H is linked to M17-M17 C")
 
+    # The reply is on the channel access number the question came on, or a radio set to it may not show it
+    def test_reply_uses_the_senders_channel_access_number(self):
+        gw = self.linked_gateway(extra={"General": {"InfoText": 1}})
+        for can in (0, 5, 15):
+            gw.mmdvm.send_packet(packet("NZ0P", "INFO", "?", can=can))
+            reply = gw.mmdvm.recv_until(is_packet, timeout=3.0)
+            self.assertIsNotNone(reply, f"no reply to INFO on channel access number {can}")
+            fields = packet_text(reply)
+            self.assertTrue(fields["crc_ok"])
+            self.assertEqual(fields["can"], can)
+            self.assertEqual(fields["text"], "N1ADJ H is linked to M17-M17 C")
+
     # Unchanged by default: a packet to INFO goes to the reflector
     def test_off_by_default(self):
         gw = self.linked_gateway()
