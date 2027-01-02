@@ -471,7 +471,7 @@ int CM17Gateway::run()
 #if defined(NO_MQTT)
 		LogWarning("[MQTT] is enabled, but this M17Gateway was built without MQTT (make MQTT=0), continuing without it");
 #else
-		std::vector<std::pair<std::string, void (*)(const unsigned char*, unsigned int)>> subscriptions;
+		std::vector<std::pair<std::string, MQTT_CALLBACK>> subscriptions;
 		if (m_conf.getRemoteCommandsEnabled())
 			subscriptions.push_back(std::make_pair("command", CM17Gateway::onCommand));
 
@@ -534,6 +534,7 @@ int CM17Gateway::run()
 	// With [Remote Commands] WaitForClear, a remote link change waits until nothing has been
 	// heard, relayed or sent for a second, so it doesn't cut a call off. The latest one wins.
 	bool waitForClear = m_conf.getRemoteCommandsWaitForClear();
+	bool retainedCommands = m_conf.getMQTTRetainedCommands();
 	CTimer activity(1000U, 1U);
 	std::string heldCommand;
 	std::string heldVia;
@@ -1096,7 +1097,7 @@ int CM17Gateway::run()
 		if (remoteSocket != nullptr) {
 			sockaddr_storage addr;
 			unsigned int addrLen;
-			int res = remoteSocket->read(buffer, 99U, addr, addrLen);
+			int res = remoteSocket->read(buffer, REMOTE_COMMAND_MAX_LENGTH, addr, addrLen);
 			if (res > 0) {
 				std::string reply = remoteCommand(std::string((char*)buffer, res), "");
 				if (!reply.empty())
@@ -1104,9 +1105,27 @@ int CM17Gateway::run()
 			}
 		}
 
-		std::string command;
+		MQTTCommand command;
 		while (nextCommand(command)) {
-			std::string reply = remoteCommand(command, " over MQTT");
+			if (command.m_length > REMOTE_COMMAND_MAX_LENGTH) {
+				// Its length and not its text, which could be anything, of any size
+				LogWarning("Remote command over MQTT refused, it has %u bytes and the most is %u", command.m_length, REMOTE_COMMAND_MAX_LENGTH);
+				continue;
+			}
+
+			if (command.m_retained && !retainedCommands) {
+				// The broker hands a retained command over at every connect, so it would be acted on at every
+				// start of the gateway or the broker, over [Network] Startup
+				std::string text = command.m_text;
+				for (std::string::iterator it = text.begin(); it != text.end(); ++it) {
+					if (*it < ' ' || *it > '~')
+						*it = '.';
+				}
+				LogWarning("Remote command \"%s\" over MQTT ignored, it is a retained one ([MQTT] RetainedCommands)", text.c_str());
+				continue;
+			}
+
+			std::string reply = remoteCommand(command.m_text, " over MQTT");
 			if (!reply.empty() && m_mqtt != nullptr)
 				m_mqtt->publish("response", reply);
 		}
@@ -1348,13 +1367,20 @@ void CM17Gateway::writeJSONLink(const std::string& action, const std::string& re
 }
 
 // MQTT messages arrive on the MQTT thread, so commands are queued for the main loop
-void CM17Gateway::queueCommand(const std::string& command)
+void CM17Gateway::queueCommand(const unsigned char* command, unsigned int length, bool retained)
 {
+	MQTTCommand entry;
+	entry.m_length   = length;
+	entry.m_retained = retained;
+	// One that is too long is refused by the main loop, which has no use for its text
+	if (length <= REMOTE_COMMAND_MAX_LENGTH)
+		entry.m_text.assign((const char*)command, length);
+
 	std::lock_guard<std::mutex> lock(m_commandMutex);
-	m_commands.push_back(command);
+	m_commands.push_back(entry);
 }
 
-bool CM17Gateway::nextCommand(std::string& command)
+bool CM17Gateway::nextCommand(MQTTCommand& command)
 {
 	std::lock_guard<std::mutex> lock(m_commandMutex);
 	if (m_commands.empty())
@@ -1365,10 +1391,9 @@ bool CM17Gateway::nextCommand(std::string& command)
 	return true;
 }
 
-void CM17Gateway::onCommand(const unsigned char* command, unsigned int length)
+void CM17Gateway::onCommand(const unsigned char* command, unsigned int length, bool retained)
 {
-	assert(command != nullptr);
-
-	if (m_gateway != nullptr)
-		m_gateway->queueCommand(std::string((const char*)command, length));
+	// An empty message has no payload at all
+	if (m_gateway != nullptr && (command != nullptr || length == 0U))
+		m_gateway->queueCommand(command, length, retained);
 }

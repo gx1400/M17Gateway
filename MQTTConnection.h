@@ -46,9 +46,13 @@ enum class MQTT_QOS : int {
 	EXACTLY_ONCE  = 2
 };
 
+// Called, on the MQTT thread, with a message on a subscribed topic. retained is set on one the broker had
+// kept and hands over at subscribing, which is at every connect, and not on one published meanwhile.
+typedef void (*MQTT_CALLBACK)(const unsigned char* data, unsigned int length, bool retained);
+
 class CMQTTConnection {
 public:
-	CMQTTConnection(const std::string& host, unsigned short port, const std::string& name, const bool authEnabled, const std::string& username, const std::string& password, const std::vector<std::pair<std::string, void (*)(const unsigned char*, unsigned int)>>& subs, unsigned int keepalive, MQTT_QOS qos = MQTT_QOS::EXACTLY_ONCE);
+	CMQTTConnection(const std::string& host, unsigned short port, const std::string& name, const bool authEnabled, const std::string& username, const std::string& password, const std::vector<std::pair<std::string, MQTT_CALLBACK>>& subs, unsigned int keepalive, MQTT_QOS qos = MQTT_QOS::EXACTLY_ONCE);
 	~CMQTTConnection();
 
 	bool open();
@@ -76,7 +80,7 @@ private:
 	bool           m_authEnabled;
 	std::string    m_username;
 	std::string    m_password;
-	std::vector<std::pair<std::string, void (*)(const unsigned char*, unsigned int)>> m_subs;
+	std::vector<std::pair<std::string, MQTT_CALLBACK>> m_subs;
 	unsigned int   m_keepalive;
 	MQTT_QOS       m_qos;
 	mosquitto*     m_mosq;

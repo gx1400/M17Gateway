@@ -100,6 +100,7 @@ public:
 	std::string    getMQTTUsername() const;
 	std::string    getMQTTPassword() const;
 	std::string    getMQTTName() const;
+	bool           getMQTTRetainedCommands() const;
 
 	// The Remote Commands section
 	bool           getRemoteCommandsEnabled() const;
@@ -171,6 +172,7 @@ private:
 	std::string    m_mqttUsername;
 	std::string    m_mqttPassword;
 	std::string    m_mqttName;
+	bool           m_mqttRetainedCommands;
 
 	bool           m_remoteCommandsEnabled;
 	unsigned short m_remoteCommandsPort;
