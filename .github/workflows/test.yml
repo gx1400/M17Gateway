@@ -22,7 +22,7 @@ jobs:
       - name: Install build dependencies
         run: |
           apt-get update
-          apt-get install -y --no-install-recommends build-essential git ca-certificates python3 libmosquitto-dev nlohmann-json3-dev
+          apt-get install -y --no-install-recommends build-essential git ca-certificates python3 libmosquitto-dev nlohmann-json3-dev mosquitto
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -33,4 +33,5 @@ jobs:
         run: |
           # The Makefile runs git for the version, and the container's user doesn't own the checkout
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          make -C tests e2e
+          # The MQTT tests need the broker installed above: fail, don't skip, if it's missing
+          E2E_REQUIRE_MQTT=1 make -C tests e2e

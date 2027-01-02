@@ -64,7 +64,7 @@ file M17Gateway
 if [ "${SKIP_TESTS:-0}" != "1" ]; then
 	make -C tests clean >/dev/null
 	make -C tests unit CXX="$cxx" RUN="${run[*]}"
-	E2E_EXEC="${run[*]}" python3 -W ignore::ResourceWarning tests/e2e/run.py ./M17Gateway
+	E2E_REQUIRE_MQTT=1 E2E_EXEC="${run[*]}" python3 -W ignore::ResourceWarning tests/e2e/run.py ./M17Gateway
 fi
 
 name=M17Gateway-$version-$debian-$arch-$variant
