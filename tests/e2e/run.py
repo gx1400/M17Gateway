@@ -26,7 +26,7 @@ import unittest
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from fakes import (FakeReflector, Gateway, decode_callsign, encode_callsign, frame_fields,  # noqa: E402
-                   packet, stream_frame)
+                   meta_text, packet, stream_frame)
 
 BINARY = None
 SOURCE_DIR = None
@@ -429,6 +429,28 @@ class VoiceTest(GatewayTest):
         last = [f for f in frames if frame_fields(f)["fn"] & 0x8000]
         self.assertEqual(len(last), 1, f"{len(frames)} frames, {len(last)} marked last")
         self.assertIs(frames[-1], last[0])
+
+    def test_info_text_when_linked(self):
+        gw = self.linked_gateway(voice=True, audio_dir=self.audio())
+        gw.mmdvm.collect(4.0, is_stream)
+        gw.mmdvm.transmit("N1ADJ", "INFO", frames=2)
+        self.assertIn("Linked to M17-M17 C", meta_text(gw.mmdvm.collect(12.0, is_stream)))
+
+    # While the reflector hasn't answered, INFO says "linking", not "linked"
+    def test_info_while_linking_says_linking(self):
+        gw = self.gateway(startup="M17-M17_C", voice=True, audio_dir=self.audio())
+        self.assertIsNotNone(self.refl.wait_conn())
+        gw.mmdvm.collect(4.0, is_stream)
+        gw.mmdvm.transmit("N1ADJ", "INFO", frames=2)
+        frames = gw.mmdvm.collect(12.0, is_stream)
+        self.assertGreater(len(frames), 10)
+        self.assertIn("Linking to M17-M17 C", meta_text(frames))
+
+        # Once linked, INFO says linked again
+        self.refl.send(b"ACKN")
+        self.refl.answer_probe()
+        gw.mmdvm.transmit("N1ADJ", "INFO", frames=2, stream_id=0x2222)
+        self.assertIn("Linked to M17-M17 C", meta_text(gw.mmdvm.collect(12.0, is_stream)))
 
     def test_no_voice_when_disabled(self):
         gw = self.linked_gateway(voice=False)

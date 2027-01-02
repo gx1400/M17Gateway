@@ -80,6 +80,18 @@ def stream_frame(src, dst, fn, last=False, stream_id=0x1234, payload=None, crc=T
     return bytes(frame)
 
 
+def meta_text(frames):
+    """The text sent in the META field of a voice stream's frames. The text comes in up to four
+    13-byte chunks that take turns; the first META byte's low four bits say which chunk it is."""
+    chunks = {}
+    for f in frames:
+        control = f[20] & 0x0F
+        if control:
+            index = (control & -control).bit_length() - 1
+            chunks.setdefault(index, f[21:34])
+    return b"".join(chunks[i] for i in sorted(chunks)).decode("ascii", "replace")
+
+
 def frame_fields(frame):
     return {
         "magic": frame[0:4],
