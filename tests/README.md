@@ -29,7 +29,7 @@ The tests pin what the gateway does today. If a change makes one fail, either th
   - RF link and `UNLINK` commands, `RFDrop`;
   - `Revert`/`HangTime`;
   - SIGHUP and SIGTERM;
-  - MQTT, with a real `mosquitto` broker the tests start on a free port: the link and status messages on `<Name>/json`, log lines on `<Name>/log`, and the remote commands on `<Name>/command` answered on `<Name>/response`. These are skipped when `mosquitto` isn't installed (`apt install mosquitto`); set `E2E_REQUIRE_MQTT=1` to fail instead, as CI does. Every other test points the gateway at a port with no broker.
+  - MQTT, with a real `mosquitto` broker the tests start on a free port: the link and status messages on `<Name>/json`, log lines on `<Name>/log`, and the remote commands on `<Name>/command` answered on `<Name>/response`. These are skipped when `mosquitto` isn't installed (`apt install mosquitto`); set `E2E_REQUIRE_MQTT=1` to fail instead, as CI does. Every other test runs with no `[MQTT]` section, so with MQTT off. To test a gateway built with `make MQTT=0`, build the unit tests with `MQTT=0` too and set `E2E_NO_MQTT=1` for the end-to-end tests: the MQTT tests are skipped and one more checks the build says it has no MQTT.
 
   `e2e/fakes.py` has the fake reflector, the fake MMDVMHost and the frame formats. Run one test with `python3 tests/e2e/run.py ./M17Gateway -k echo`. Set `E2E_SHOW_LOG=1` to see the gateway's output for every test; a failing test shows it anyway.
 

@@ -28,7 +28,7 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from fakes import (Broker, FakeReflector, Gateway, MqttClient, decode_callsign, encode_callsign,  # noqa: E402
+from fakes import (Broker, Endpoint, FakeReflector, Gateway, MqttClient, decode_callsign, encode_callsign,  # noqa: E402
                    find_broker, frame_fields, meta_text, packet, packet_text, stream_frame)
 
 BINARY = None
@@ -728,12 +728,52 @@ class RevertTest(GatewayTest):
         self.assertIsNone(self.refl.wait_conn(timeout=4.0))
 
 
+# A position for the APRS tests: without one nothing is sent
+APRS_INFO = {"Latitude": 39.1, "Longitude": -94.6, "Height": 10}
+
+
+class AprsTest(GatewayTest):
+    # Without MQTT the position report goes to [APRS] Address and Port over UDP, a minute after starting
+    def test_aprs_goes_over_udp_without_mqtt(self):
+        aprs = Endpoint()
+        self.addCleanup(aprs.close)
+        gw = self.gateway(extra={"APRS": {"Enable": 1, "Address": "127.0.0.1", "Port": aprs.port}, "Info": APRS_INFO})
+        report = aprs.recv(timeout=75.0)
+        self.assertIsNotNone(report, "no APRS report over UDP")
+        self.assertIn(b"N1ADJ", report)
+        gw.stop()
+        self.assertIn("Opened connection to the APRS Gateway", gw.output())
+        self.assertNotIn("connecting to MQTT", gw.output())
+
+
+class NoMqttTest(GatewayTest):
+    # A configuration with no [MQTT] section, like every one from before MQTT, doesn't use MQTT
+    def test_no_mqtt_without_the_section(self):
+        gw = self.linked_gateway()
+        self.assertEqual(gw.command("status"), "m17:conn")
+        gw.stop()
+        self.assertNotIn("connecting to MQTT", gw.output())
+
+    # A gateway built with make MQTT=0 runs with [MQTT] on, and says why there is no MQTT.
+    # Run with E2E_NO_MQTT=1 against such a build.
+    def test_a_build_without_mqtt_says_so(self):
+        if not os.environ.get("E2E_NO_MQTT"):
+            self.skipTest("for a gateway built with make MQTT=0 (E2E_NO_MQTT=1)")
+        gw = self.linked_gateway(mqtt_port=1883)
+        self.assertEqual(gw.command("status"), "m17:conn")
+        gw.stop()
+        self.assertIn("built without MQTT", gw.output())
+        self.assertNotIn("connecting to MQTT", gw.output())
+
+
 class MqttTest(GatewayTest):
     """The gateway with a real mosquitto broker: <Name>/json, <Name>/log, and the remote commands
     on <Name>/command answered on <Name>/response. Needs the mosquitto broker installed; set
     E2E_REQUIRE_MQTT=1 to fail instead of skipping without it."""
 
     def setUp(self):
+        if os.environ.get("E2E_NO_MQTT"):
+            self.skipTest("the gateway was built without MQTT (E2E_NO_MQTT=1)")
         if find_broker() is None:
             if os.environ.get("E2E_REQUIRE_MQTT"):
                 self.fail("the mosquitto broker isn't installed")
@@ -779,6 +819,36 @@ class MqttTest(GatewayTest):
         """The next link message with these values."""
         return self.client.wait_json("m17gw-e2e/json", "link",
                                      lambda v: all(v.get(k) == x for k, x in want.items()))
+
+    # [MQTT] Enable=0 turns MQTT off although the section is there
+    def test_enable_0_turns_mqtt_off(self):
+        gw = self.gateway(startup="M17-M17_C", mqtt_port=self.broker.port, extra={"MQTT": {"Enable": 0}})
+        self.assertIsNotNone(self.refl.accept())
+        self.client.publish("m17gw-e2e/command", "status")
+        self.client.pump(1.5)
+        self.assertEqual([m for m in self.client.messages if m[0] != "m17gw-e2e/command"], [])
+        self.assertEqual(gw.command("status"), "m17:conn")
+        gw.stop()
+        self.assertNotIn("connecting to MQTT", gw.output())
+
+    # Enable=1 says the same as the section alone
+    def test_enable_1_is_on(self):
+        self.mqtt_gateway(extra={"MQTT": {"Enable": 1}})
+        self.assertEqual(self.ask("host"), 'm17:"M17-M17_C"')
+
+    # With MQTT the position report goes to the APRS Gateway's topic, and nothing to the UDP port
+    def test_aprs_goes_over_mqtt_with_mqtt(self):
+        aprs = Endpoint()
+        self.addCleanup(aprs.close)
+        self.client.subscribe("aprs-gateway/aprs")
+        gw = self.gateway(mqtt_port=self.broker.port,
+                          extra={"APRS": {"Enable": 1, "Address": "127.0.0.1", "Port": aprs.port}, "Info": APRS_INFO})
+        report = self.client.wait_for(lambda t, p, r: t == "aprs-gateway/aprs", timeout=75.0)
+        self.assertIsNotNone(report, "no APRS report over MQTT")
+        self.assertIn(b"N1ADJ", report[1])
+        self.assertIsNone(aprs.recv(timeout=0.5), "an APRS report went over UDP as well")
+        gw.stop()
+        self.assertIn("APRS is sent to the APRS Gateway over MQTT", gw.output())
 
     def test_link_message_when_linked(self):
         self.gateway(startup="M17-M17_C", mqtt_port=self.broker.port)

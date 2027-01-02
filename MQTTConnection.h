@@ -19,6 +19,21 @@
 #if !defined(MQTTPUBLISHER_H)
 #define	MQTTPUBLISHER_H
 
+// Built with make MQTT=0 (NO_MQTT) there is no MQTT: the class is only declared, so that the
+// pointer to the connection, which is then always null, still compiles
+#if defined(NO_MQTT)
+
+#include <string>
+
+class CMQTTConnection {
+public:
+	bool publish(const char*, const char*, bool = false) { return false; }
+	bool publish(const char*, const std::string&, bool = false) { return false; }
+	void close() {}
+};
+
+#else
+
 #include <mosquitto.h>
 
 #include <vector>
@@ -61,6 +76,8 @@ private:
 	static void onMessage(mosquitto* mosq, void* obj, const mosquitto_message* message);
 	static void onDisconnect(mosquitto* mosq, void* obj, int rc);
 };
+
+#endif
 
 #endif
 

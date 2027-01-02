@@ -6,7 +6,8 @@
 #	make -C tests e2e	# the tests of the real gateway binary only
 #
 # The unit tests need a C++11 compiler and libmosquitto (with nlohmann/json). The e2e tests need python3, and build the
-# gateway with the top-level Makefile first.
+# gateway with the top-level Makefile first. With MQTT=0 both build without MQTT, as "make MQTT=0" does, and need
+# neither library.
 
 CXX      ?= c++
 CXXFLAGS ?= -g -O1 -Wall -std=c++11 -pthread
@@ -25,6 +26,12 @@ TEST_OBJECTS = TestMain.o ConfTests.o M17LSFTests.o M17NetworkTests.o M17UtilsTe
 
 CPPFLAGS = -DHAVE_LOG_H -DSOURCE_DIR='"$(abspath $(SRC))"' -I$(SRC) -Iunit
 
+MQTTLIBS = -lmosquitto
+ifeq ($(MQTT),0)
+CPPFLAGS += -DNO_MQTT
+MQTTLIBS =
+endif
+
 all:	unit e2e
 
 unit:	$(BUILD)/unit-tests
@@ -35,7 +42,7 @@ e2e:
 	$(PYTHON) e2e/run.py $(abspath $(SRC))/M17Gateway
 
 $(BUILD)/unit-tests:	$(addprefix $(BUILD)/gw/,$(GATEWAY_OBJECTS)) $(addprefix $(BUILD)/,$(TEST_OBJECTS))
-	$(CXX) $(CXXFLAGS) -o $@ $^ -lpthread -lmosquitto
+	$(CXX) $(CXXFLAGS) -o $@ $^ -lpthread $(MQTTLIBS)
 
 $(BUILD)/gw/%.o:	$(SRC)/%.cpp | $(BUILD)/gw
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -c -o $@ $<

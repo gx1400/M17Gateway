@@ -36,6 +36,7 @@ Each binary is built with a Debian release's own compiler and libraries, and run
 - A **bookworm** build needs glibc 2.34 or newer. It runs on bookworm and trixie (Pi-Star 4.3, Raspberry Pi OS 12 and 13).
 - A **trixie** build needs glibc 2.38 or newer, and bookworm has 2.36, so it doesn't run on bookworm.
 - A **gpsd** build also needs its release's libgps: `libgps.so.28` on bookworm, `libgps.so.30` on trixie. So a bookworm gpsd build doesn't run on trixie (current WPSD). Use the trixie one there.
+- **Every** build is made with MQTT and needs libmosquitto (`libmosquitto1` on both releases), whether or not MQTT is used. There is no release build without it: someone who can't install the library builds from source with `make MQTT=0`.
 
 Each archive's `VERSION` file lists the glibc and libraries its binary needs.
 

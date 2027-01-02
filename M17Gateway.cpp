@@ -465,18 +465,24 @@ int CM17Gateway::run()
 	// MQTT, as in G4KLX's gateway programs, in addition to the log file and the UDP remote commands:
 	// status and link messages on <Name>/json, log lines on <Name>/log, and the remote commands on
 	// <Name>/command, answered on <Name>/response. The connection retries in the background if the
-	// broker isn't there.
+	// broker isn't there. Off with [MQTT] Enable=0, or with no [MQTT] section at all.
 	m_gateway = this;
-	std::vector<std::pair<std::string, void (*)(const unsigned char*, unsigned int)>> subscriptions;
-	if (m_conf.getRemoteCommandsEnabled())
-		subscriptions.push_back(std::make_pair("command", CM17Gateway::onCommand));
+	if (m_conf.getMQTTEnabled()) {
+#if defined(NO_MQTT)
+		LogWarning("[MQTT] is enabled, but this M17Gateway was built without MQTT (make MQTT=0), continuing without it");
+#else
+		std::vector<std::pair<std::string, void (*)(const unsigned char*, unsigned int)>> subscriptions;
+		if (m_conf.getRemoteCommandsEnabled())
+			subscriptions.push_back(std::make_pair("command", CM17Gateway::onCommand));
 
-	m_mqtt = new CMQTTConnection(m_conf.getMQTTAddress(), m_conf.getMQTTPort(), m_conf.getMQTTName(), m_conf.getMQTTAuthEnabled(), m_conf.getMQTTUsername(), m_conf.getMQTTPassword(), subscriptions, m_conf.getMQTTKeepalive());
-	ret = m_mqtt->open();
-	if (!ret) {
-		delete m_mqtt;
-		m_mqtt = nullptr;
-		LogWarning("Unable to start MQTT, continuing without it");
+		m_mqtt = new CMQTTConnection(m_conf.getMQTTAddress(), m_conf.getMQTTPort(), m_conf.getMQTTName(), m_conf.getMQTTAuthEnabled(), m_conf.getMQTTUsername(), m_conf.getMQTTPassword(), subscriptions, m_conf.getMQTTKeepalive());
+		ret = m_mqtt->open();
+		if (!ret) {
+			delete m_mqtt;
+			m_mqtt = nullptr;
+			LogWarning("Unable to start MQTT, continuing without it");
+		}
+#endif
 	}
 
 	createGPS();
@@ -1261,10 +1267,13 @@ void CM17Gateway::createGPS()
 		return;
 
 	std::string callsign  = m_conf.getCallsign();
+	std::string address   = m_conf.getAPRSAddress();
+	unsigned int port     = m_conf.getAPRSPort();
 	std::string suffix    = m_conf.getAPRSSuffix();
 	bool debug            = m_conf.getDebug();
 
-	m_writer = new CAPRSWriter(callsign, suffix, debug);
+	// Over MQTT when that's on, else to the address and port over UDP
+	m_writer = new CAPRSWriter(callsign, suffix, address, port, debug);
 
 	unsigned int txFrequency = m_conf.getTxFrequency();
 	unsigned int rxFrequency = m_conf.getRxFrequency();
@@ -1296,12 +1305,14 @@ void CM17Gateway::createGPS()
 
 void CM17Gateway::writeJSONStatus(const std::string& message)
 {
+#if !defined(NO_MQTT)
 	nlohmann::json json;
 
 	json["timestamp"] = CUtils::createTimestamp();
 	json["message"]   = message;
 
 	WriteJSON("status", json, false);
+#endif
 }
 
 // As G4KLX's gateway programs' link message, with protocol "m17" and the module in its own field.
@@ -1309,6 +1320,7 @@ void CM17Gateway::writeJSONStatus(const std::string& message)
 // starts later still sees the current link.
 void CM17Gateway::writeJSONLink(const std::string& action, const std::string& reason)
 {
+#if !defined(NO_MQTT)
 	nlohmann::json json;
 
 	json["timestamp"] = CUtils::createTimestamp();
@@ -1328,6 +1340,7 @@ void CM17Gateway::writeJSONLink(const std::string& action, const std::string& re
 	json["protocol"] = "m17";
 
 	WriteJSON("link", json, true);
+#endif
 }
 
 // MQTT messages arrive on the MQTT thread, so commands are queued for the main loop

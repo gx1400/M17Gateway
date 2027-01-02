@@ -16,14 +16,17 @@
  *   Foundation, Inc., 675 Mass Ave, Cambridge, MA 02139, USA.
  */
 
-#include "MQTTConnection.h"
 #include "APRSWriter.h"
+#include "MQTTConnection.h"
 #include "Log.h"
 
 #include <cstdio>
 #include <cassert>
 #include <cstring>
 #include <cmath>
+
+// The MQTT connection, null when MQTT is off
+extern CMQTTConnection* m_mqtt;
 
 #if defined(USE_GPSD)
 // Mobile beacon timing, as in the gpsd support of G4KLX's gateways
@@ -32,9 +35,7 @@ const unsigned int STATIONARY_INTERVAL_SECS = 3600U;
 const double       MOVED_DISTANCE_METRES    = 50.0;
 #endif
 
-extern CMQTTConnection* m_mqtt;
-
-CAPRSWriter::CAPRSWriter(const std::string& callsign, const std::string& suffix, bool debug) :
+CAPRSWriter::CAPRSWriter(const std::string& callsign, const std::string& suffix, const std::string& address, unsigned int port, bool debug) :
 m_idTimer(1000U),
 m_callsign(callsign),
 m_debug(debug),
@@ -44,7 +45,11 @@ m_latitude(0.0F),
 m_longitude(0.0F),
 m_height(0),
 m_desc(),
-m_symbol()
+m_symbol(),
+m_aprsAddr(),
+m_aprsAddrLen(0U),
+m_aprsSocket(),
+m_useMQTT(false)
 #if defined(USE_GPSD)
 ,m_gpsdEnabled(false),
 m_gpsdAddress(),
@@ -69,6 +74,8 @@ m_sentLongitude(0.0)
 #endif
 {
 	assert(!callsign.empty());
+	assert(!address.empty());
+	assert(port > 0U);
 
 	// An M17 callsign may carry a Station ID ("W0CHP-1"), which APRS-IS
 	// would refuse with an SSID after it ("W0CHP-1-H"): it is dropped, and
@@ -76,6 +83,9 @@ m_sentLongitude(0.0)
 	m_callsign = m_callsign.substr(0U, m_callsign.find('-'));
 	if (!suffix.empty())
 		m_callsign += "-" + suffix.substr(0U, 2U);
+
+	if (CUDPSocket::lookup(address, port, m_aprsAddr, m_aprsAddrLen) != 0)
+		m_aprsAddrLen = 0U;
 }
 
 CAPRSWriter::~CAPRSWriter()
@@ -111,11 +121,28 @@ void CAPRSWriter::setGPSDLocation(const std::string& address, const std::string&
 
 bool CAPRSWriter::open()
 {
+	// With MQTT the APRS Gateway takes the packets from the broker, without it over UDP as before
+	m_useMQTT = m_mqtt != nullptr;
+
+	if (!m_useMQTT && m_aprsAddrLen == 0U) {
+		LogError("Unable to resolve the address of the APRS Gateway");
+		return false;
+	}
+
 #if defined(USE_GPSD)
 	// gpsd may not be up yet; clock() retries
 	if (m_gpsdEnabled && !connectGPSD())
 		m_gpsdTimer.start();
 #endif
+	if (m_useMQTT) {
+		LogMessage("APRS is sent to the APRS Gateway over MQTT");
+	} else {
+		bool ret = m_aprsSocket.open(m_aprsAddr);
+		if (!ret)
+			return false;
+
+		LogMessage("Opened connection to the APRS Gateway");
+	}
 
 	m_idTimer.setTimeout(60U);
 	m_idTimer.start();
@@ -130,9 +157,12 @@ void CAPRSWriter::write(const char* data)
 	if (m_debug)
 		LogDebug("APRS ==> %s", data);
 
-	// The APRS Gateway takes the gateways' packets over MQTT
-	if (m_mqtt != nullptr)
-		m_mqtt->publish("aprs-gateway/aprs", data);
+	if (m_useMQTT) {
+		if (m_mqtt != nullptr)
+			m_mqtt->publish("aprs-gateway/aprs", data);
+	} else {
+		m_aprsSocket.write((unsigned char*)data, (unsigned int)::strlen(data), m_aprsAddr, m_aprsAddrLen);
+	}
 }
 
 void CAPRSWriter::clock(unsigned int ms)
@@ -188,6 +218,9 @@ void CAPRSWriter::clock(unsigned int ms)
 
 void CAPRSWriter::close()
 {
+	if (!m_useMQTT)
+		m_aprsSocket.close();
+
 #if defined(USE_GPSD)
 	if (m_gpsdEnabled && m_gpsdConnected) {
 		::gps_stream(&m_gpsdData, WATCH_DISABLE, nullptr);

@@ -2,7 +2,7 @@ CC      = cc
 CXX     = c++
 
 # MQTT needs libmosquitto and nlohmann/json (Debian: libmosquitto-dev nlohmann-json3-dev,
-# Alpine: mosquitto-dev nlohmann-json)
+# Alpine: mosquitto-dev nlohmann-json). "make MQTT=0" builds without MQTT, and needs neither.
 
 # Use the following CFLAGS and LIBS if you don't want to use gpsd.
 CFLAGS  = -g -O3 -Wall -DHAVE_LOG_H -std=c++11 -pthread
@@ -13,6 +13,11 @@ LIBS    = -lpthread -lmosquitto
 #LIBS    = -lpthread -lgps -lmosquitto
 
 LDFLAGS = -g
+
+ifeq ($(MQTT),0)
+override CFLAGS += -DNO_MQTT
+override LIBS   := $(filter-out -lmosquitto,$(LIBS))
+endif
 
 OBJECTS =	APRSWriter.o Conf.o Echo.o GPSHandler.o Log.o M17LSF.o M17Network.o M17Gateway.o M17Utils.o MQTTConnection.o Reflectors.o \
 		RptNetwork.o StopWatch.o Thread.o Timer.o UDPSocket.o Utils.o Voice.o

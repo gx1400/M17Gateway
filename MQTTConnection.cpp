@@ -18,6 +18,9 @@
 
 #include "MQTTConnection.h"
 
+// Built with make MQTT=0 there is no MQTT, and no need for libmosquitto
+#if !defined(NO_MQTT)
+
 #include <cassert>
 #include <cstdio>
 #include <cstring>
@@ -228,3 +231,5 @@ void CMQTTConnection::onDisconnect(mosquitto* mosq, void* obj, int rc)
 	CMQTTConnection* p = static_cast<CMQTTConnection*>(obj);
 	p->m_connected = false;
 }
+
+#endif

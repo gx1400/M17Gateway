@@ -19,6 +19,7 @@
 #ifndef	APRSWriter_H
 #define	APRSWriter_H
 
+#include "UDPSocket.h"
 #include "Timer.h"
 
 #include <string>
@@ -41,7 +42,7 @@
 
 class CAPRSWriter {
 public:
-	CAPRSWriter(const std::string& callsign, const std::string& suffix, bool debug);
+	CAPRSWriter(const std::string& callsign, const std::string& suffix, const std::string& address, unsigned int port, bool debug);
 	~CAPRSWriter();
 
 	bool open();
@@ -69,6 +70,10 @@ private:
 	int               m_height;
 	std::string       m_desc;
 	std::string       m_symbol;
+	sockaddr_storage  m_aprsAddr;
+	unsigned int      m_aprsAddrLen;
+	CUDPSocket        m_aprsSocket;
+	bool              m_useMQTT;
 #if defined(USE_GPSD)
 	bool              m_gpsdEnabled;
 	std::string       m_gpsdAddress;

@@ -70,6 +70,8 @@ m_logFileRoot(),
 m_logFileRotate(true),
 m_logMQTTLevel(0U),
 m_aprsEnabled(false),
+m_aprsAddress("127.0.0.1"),
+m_aprsPort(8673U),
 m_aprsSuffix(),
 m_aprsDescription(),
 m_aprsSymbol(),
@@ -89,6 +91,7 @@ m_networkRelinkAfterDisc(0U),
 m_networkStartup(),
 m_networkRevert(false),
 m_networkDebug(false),
+m_mqttEnabled(false),
 m_mqttAddress("127.0.0.1"),
 m_mqttPort(1883U),
 m_mqttKeepalive(60U),
@@ -137,8 +140,12 @@ bool CConf::read()
 				section = SECTION::VOICE;
 			else if (::strncmp(buffer, "[Network]", 9U) == 0)
 				section = SECTION::NETWORK;
-			else if (::strncmp(buffer, "[MQTT]", 6U) == 0)
+			else if (::strncmp(buffer, "[MQTT]", 6U) == 0) {
+				// A configuration from before [MQTT] Enable has MQTT on by having the section, and
+				// one from before MQTT has no section and so has it off. Enable says otherwise.
 				section = SECTION::MQTT;
+				m_mqttEnabled = true;
+			}
 			else if (::strncmp(buffer, "[Remote Commands]", 17U) == 0)
 				section = SECTION::REMOTE_COMMANDS;
 			else
@@ -247,6 +254,10 @@ bool CConf::read()
 		} else if (section == SECTION::APRS) {
 			if (::strcmp(key, "Enable") == 0)
 				m_aprsEnabled = ::atoi(value) == 1;
+			else if (::strcmp(key, "Address") == 0)
+				m_aprsAddress = value;
+			else if (::strcmp(key, "Port") == 0)
+				m_aprsPort = (unsigned int)::atoi(value);
 			else if (::strcmp(key, "Suffix") == 0)
 				m_aprsSuffix = value;
 			else if (::strcmp(key, "Description") == 0)
@@ -289,7 +300,9 @@ bool CConf::read()
 			else if (::strcmp(key, "Debug") == 0)
 				m_networkDebug = ::atoi(value) == 1;
 		} else if (section == SECTION::MQTT) {
-			if (::strcmp(key, "Address") == 0)
+			if (::strcmp(key, "Enable") == 0)
+				m_mqttEnabled = ::atoi(value) == 1;
+			else if (::strcmp(key, "Address") == 0)
 				m_mqttAddress = value;
 			else if (::strcmp(key, "Port") == 0)
 				m_mqttPort = (unsigned short)::atoi(value);
@@ -450,6 +463,16 @@ bool CConf::getAPRSEnabled() const
 	return m_aprsEnabled;
 }
 
+std::string CConf::getAPRSAddress() const
+{
+	return m_aprsAddress;
+}
+
+unsigned int CConf::getAPRSPort() const
+{
+	return m_aprsPort;
+}
+
 std::string CConf::getAPRSSuffix() const
 {
 	return m_aprsSuffix;
@@ -553,6 +576,11 @@ bool CConf::getRemoteCommandsEnabled() const
 unsigned short CConf::getRemoteCommandsPort() const
 {
 	return m_remoteCommandsPort;
+}
+
+bool CConf::getMQTTEnabled() const
+{
+	return m_mqttEnabled;
 }
 
 std::string CConf::getMQTTAddress() const
