@@ -116,6 +116,16 @@ def packet(src, dst, text):
     return b"M17P" + bytes(lsf) + bytes(data)
 
 
+def packet_text(data):
+    """The sender, destination and SMS text of an M17P packet, with whether both CRCs are right."""
+    lsf = data[4:34]
+    payload = data[34:]
+    body, crc = payload[:-2], payload[-2:]
+    ok = crc16(lsf[:28]) == int.from_bytes(lsf[28:30], "big") and crc16(body) == int.from_bytes(crc, "big")
+    text = body[1:].split(b"\x00")[0].decode("ascii", "replace") if body[:1] == b"\x05" else None
+    return {"dst": decode_callsign(lsf[0:6]), "src": decode_callsign(lsf[6:12]), "text": text, "crc_ok": ok}
+
+
 def free_ports(n):
     """n different free UDP ports. The sockets stay open until all are chosen, so the system
     can't hand out the same port twice."""

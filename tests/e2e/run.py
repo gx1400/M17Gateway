@@ -27,7 +27,7 @@ import unittest
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from fakes import (FakeReflector, Gateway, decode_callsign, encode_callsign, frame_fields,  # noqa: E402
-                   meta_text, packet, stream_frame)
+                   meta_text, packet, packet_text, stream_frame)
 
 BINARY = None
 SOURCE_DIR = None
@@ -453,6 +453,57 @@ class PacketTest(GatewayTest):
         self.refl.collect(5.5, is_packet)  # the unanswered probes
         gw.mmdvm.send_packet(packet("N1ADJ", "NZ0P", "hi"))
         self.assertEqual(self.refl.collect(0.5, is_user_packet), [])
+
+
+class InfoTextTest(GatewayTest):
+    """[General] InfoText=1: a text message to INFO is answered with the link state."""
+
+    def ask(self, gw):
+        gw.mmdvm.send_packet(packet("NZ0P", "INFO", "?"))
+        reply = gw.mmdvm.recv_until(is_packet, timeout=3.0)
+        self.assertIsNotNone(reply, "no reply to INFO")
+        fields = packet_text(reply)
+        self.assertTrue(fields["crc_ok"])
+        self.assertEqual(fields["dst"], "NZ0P")
+        self.assertEqual(fields["src"], "N1ADJ   H")
+        return fields["text"]
+
+    def test_linked(self):
+        gw = self.linked_gateway(extra={"General": {"InfoText": 1}})
+        self.assertEqual(self.ask(gw), "N1ADJ H is linked to M17-M17 C")
+        self.assertEqual(self.refl.collect(0.3, is_user_packet), [])
+
+    def test_not_linked(self):
+        gw = self.gateway(extra={"General": {"InfoText": 1}})
+        self.assertEqual(self.ask(gw), "N1ADJ H is not linked to a reflector")
+
+    def test_linking(self):
+        gw = self.gateway(startup="M17-M17_C", extra={"General": {"InfoText": 1}})
+        self.assertIsNotNone(self.refl.wait_conn())
+        self.assertEqual(self.ask(gw), "N1ADJ H is not linked; trying to link to M17-M17 C")
+
+    def test_refused(self):
+        gw = self.gateway(startup="M17-M17_C", extra={"General": {"InfoText": 1}})
+        self.assertIsNotNone(self.refl.wait_conn())
+        self.refl.send(b"NACK")
+        time.sleep(0.3)
+        self.assertEqual(self.ask(gw), "N1ADJ H is not linked; M17-M17 C refused the link")
+
+    # With PrefixedCommands too, a text message to /INFO or #INFO is answered the same way
+    def test_prefixed_info_text(self):
+        gw = self.linked_gateway(extra={"General": {"InfoText": 1, "PrefixedCommands": 1}})
+        gw.mmdvm.send_packet(packet("NZ0P", "#INFO", "?"))
+        reply = gw.mmdvm.recv_until(is_packet, timeout=3.0)
+        self.assertIsNotNone(reply, "no reply to #INFO")
+        self.assertEqual(packet_text(reply)["text"], "N1ADJ H is linked to M17-M17 C")
+
+    # Unchanged by default: a packet to INFO goes to the reflector
+    def test_off_by_default(self):
+        gw = self.linked_gateway()
+        sent = packet("NZ0P", "INFO", "?")
+        gw.mmdvm.send_packet(sent)
+        self.assertEqual(self.refl.recv_until(is_user_packet), sent)
+        self.assertIsNone(gw.mmdvm.recv_until(is_packet, timeout=1.5))
 
 
 class RFCommandTest(GatewayTest):

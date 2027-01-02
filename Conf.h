@@ -41,6 +41,7 @@ public:
 	bool         getDaemon() const;
 	std::vector<std::string> getRFDrop() const;
 	bool         getPrefixedCommands() const;
+	bool         getInfoText() const;
 
 	// The Info section
 	unsigned int getRxFrequency() const;
@@ -106,6 +107,7 @@ private:
 	bool         m_daemon;
 	std::vector<std::string> m_rfDrop;
 	bool         m_prefixedCommands;
+	bool         m_infoText;
 
 	unsigned int m_rxFrequency;
 	unsigned int m_txFrequency;

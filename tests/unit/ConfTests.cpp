@@ -144,6 +144,23 @@ TEST(conf_prefixed_commands)
 	CHECK(!sample.getPrefixedCommands());
 }
 
+TEST(conf_info_text)
+{
+	CTempFile none("[General]\nCallsign=N1ADJ\n");
+	CConf confNone(none.path());
+	CHECK(confNone.read());
+	CHECK(!confNone.getInfoText());
+
+	CTempFile set("[General]\nInfoText=1\n");
+	CConf conf(set.path());
+	CHECK(conf.read());
+	CHECK(conf.getInfoText());
+
+	CConf sample(SOURCE_DIR "/M17Gateway.ini");
+	CHECK(sample.read());
+	CHECK(!sample.getInfoText());
+}
+
 TEST(conf_missing_file)
 {
 	CConf conf("/nonexistent/M17Gateway.ini");
